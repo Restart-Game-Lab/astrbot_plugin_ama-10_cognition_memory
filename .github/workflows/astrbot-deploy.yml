@@ -129,7 +129,12 @@ jobs:
                 echo "::error::插件目录存在本地改动，已中止部署"
                 exit 1
               fi
-              git -C "${plugin_path}" fetch --no-tags origin refs/heads/main
+              if [ "$(git -C "${plugin_path}" rev-parse --is-shallow-repository)" = true ]; then
+                # 兄弟插件首次部署使用 --depth 1；先补全历史才能判断是否快进。
+                git -C "${plugin_path}" fetch --unshallow --no-tags origin refs/heads/main
+              else
+                git -C "${plugin_path}" fetch --no-tags origin refs/heads/main
+              fi
               main_ref=FETCH_HEAD
             else
               # 先把新代码下载到暂存目录，不因拉取失败或提交过期移走旧安装。
