@@ -48,7 +48,7 @@ astrbot_plugin_ama-10_cognition_memory/
 ├── _conf_schema.json       # 插件配置面板 Schema
 ├── core/
 │   ├── base/               # 基础配置、常量、异常
-│   ├── managers/           # 记忆引擎、图记忆、会话、原子生命周期、备份
+│   ├── managers/           # 记忆引擎、图记忆、会话、原子生命周期
 │   ├── models/             # 记忆原子、图谱、会话模型
 │   ├── processors/         # 记忆提取/分类、图谱抽取、实体消歧、文本预处理
 │   ├── retrieval/          # BM25 / 向量 / 图检索 + RRF 融合
@@ -118,7 +118,6 @@ CREATE EXTENSION IF NOT EXISTS vector;
 | `agent_tools.*` | Agent 主动记忆工具开关 | — |
 | `graph_memory.*` | 图记忆双路检索、记忆原子化 | — |
 | `index_rebuild_settings.*` | 索引重建批量与限速 | — |
-| `backup_settings.*` | 每日自动备份 | — |
 | `forgetting_agent.*` | 旧记忆自动清理 | — |
 | `migration_settings.*` | 数据库自动迁移 | — |
 
@@ -154,7 +153,7 @@ CREATE EXTENSION IF NOT EXISTS vector;
 
 ## 更新
 
-升级前停止插件，使用 PostgreSQL 备份工具备份数据库并验证恢复。插件版本变化时，默认使用 `pg_dump` 备份目标 schema，并用 `pg_restore --list` 检查归档；运行环境须提供与服务端兼容的 `pg_dump` 和 `pg_restore`。备份失败会阻止版本升级，以保护现有数据。每日备份存于插件数据目录 `backups/`，仅清理插件生成的过期 `.dump` 文件。`public` schema 的备份包含该 schema 中其他应用的数据；恢复前请检查归档及目标库，勿覆盖线上数据库。
+插件不再提供自动数据库备份；升级前请按需使用外部 PostgreSQL 备份并验证恢复。移除此功能不会删除已生成的备份文件。
 
 更新代码后重载插件或重启 AstrBot。向量维度与当前模型不匹配时，插件会停止对应检索/写入并保留旧向量，不会自动清空；先备份数据库，再使用原模型或进行受控迁移。`/lmem rebuild-index` 只补写缺失向量，不会切换模型或覆盖已有向量。此 fork 不提供 SQLite/FAISS 后端。
 
@@ -168,7 +167,7 @@ CREATE EXTENSION IF NOT EXISTS vector;
 
 仓库 Actions Secrets：`SSH_HOST`、`SSH_USER`、`SSH_PRIVATE_KEY`、`PLUGIN_DIR`（插件根目录）和 `ASTRBOT_API_KEY`（有 `plugin` 权限的 AstrBot `abk_` 密钥，不是模型的 OpenAI 密钥）。可选 `SSH_PORT`（默认 22）、`SSH_PASSPHRASE`、`SSH_FINGERPRINT`（推荐配置）、`ASTRBOT_PORT`（默认 6185）。Git 镜像沿用 `https://ghproxy.net/`，可通过仓库变量 `GIT_MIRROR` 覆盖。
 
-部署前须在 **AstrBot 的运行环境**提供兼容的 `pg_dump` 和 `pg_restore`，并配置 PostgreSQL 备份。CI 不连接生产数据库；OpenAPI 重载成功不代表已验证线上召回或 Dashboard。
+CI 不连接生产数据库；OpenAPI 重载成功不代表已验证线上召回或 Dashboard。
 
 ## 许可证
 

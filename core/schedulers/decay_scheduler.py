@@ -1,6 +1,6 @@
 """
 记忆重要性衰减调度器
-每日自动对记忆重要性进行衰减处理，并定期备份数据库
+每日自动对记忆重要性进行衰减处理
 """
 
 import asyncio
@@ -13,7 +13,6 @@ from typing import TYPE_CHECKING
 from astrbot.api import logger
 
 if TYPE_CHECKING:
-    from ..managers.backup_manager import BackupManager
     from ..managers.memory_engine import MemoryEngine
 
 
@@ -25,7 +24,6 @@ class DecayScheduler:
     1. 每日凌晨自动执行衰减
     2. 启动时检查并补偿错过的衰减
     3. 防止同一天重复执行
-    4. 定期自动备份数据库
     """
 
     def __init__(
@@ -35,9 +33,6 @@ class DecayScheduler:
         data_dir: str,
         check_hour: int = 0,
         check_minute: int = 5,
-        backup_manager: "BackupManager | None" = None,
-        backup_enabled: bool = True,
-        backup_keep_days: int = 7,
     ):
         """
         初始化衰减调度器
@@ -48,18 +43,12 @@ class DecayScheduler:
             data_dir: 数据目录，用于存储状态文件
             check_hour: 每日执行时间（小时）
             check_minute: 每日执行时间（分钟）
-            backup_manager: PostgreSQL 备份管理器
-            backup_enabled: 是否启用每日自动备份
-            backup_keep_days: 备份保留天数，超期自动删除
         """
         self.memory_engine = memory_engine
         self.decay_rate = decay_rate
         self.data_dir = Path(data_dir)
         self.check_hour = check_hour
         self.check_minute = check_minute
-        self.backup_manager = backup_manager
-        self.backup_enabled = backup_enabled
-        self.backup_keep_days = backup_keep_days
 
         self._state_file = self.data_dir / "decay_state.json"
         self._task: asyncio.Task | None = None
@@ -175,7 +164,6 @@ class DecayScheduler:
 
         if last_date_str == today_str:
             logger.debug("[衰减调度] 今日已执行过衰减，跳过")
-            await self._run_backup()
             return
 
         missed_days = await self._calculate_missed_days()
@@ -184,26 +172,7 @@ class DecayScheduler:
         if missed_days > 0:
             logger.info(f"[衰减调度] 检测到错过 {missed_days} 天衰减，执行补偿")
 
-        await self._run_backup()
         await self._execute_decay(total_days)
-
-    async def _run_backup(self) -> None:
-        """Back up independently of decay; failed backups are retried at startup."""
-        if not self.backup_enabled or not self.backup_manager:
-            return
-        state = await self._load_state()
-        today = self._get_today_str()
-        if state.get("last_backup_date") == today:
-            return
-        try:
-            path = await self.backup_manager.create_backup()
-            state = await self._load_state()
-            state["last_backup_date"] = today
-            await self._save_state(state)
-            await self.backup_manager.cleanup_old_backups(self.backup_keep_days)
-            logger.info(f"[衰减调度] PostgreSQL 备份完成: {path}")
-        except Exception as e:
-            logger.error(f"[衰减调度] PostgreSQL 备份失败: {e}", exc_info=True)
 
     def _seconds_until_next_run(self) -> float:
         """计算距离下次执行的秒数"""
@@ -232,7 +201,6 @@ class DecayScheduler:
                 if not self._running:
                     break
 
-                await self._run_backup()
                 await self._execute_decay(1)
 
             except asyncio.CancelledError:

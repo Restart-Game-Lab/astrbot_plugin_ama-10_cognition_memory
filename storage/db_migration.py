@@ -444,9 +444,6 @@ class DBMigration:
     async def migrate(self, progress_callback=None) -> dict[str, Any]:
         return await self.ensure_schema(None)
 
-    async def create_backup(self) -> str | None:
-        return None
-
     async def get_migration_info(self) -> dict[str, Any]:
         return {
             "current_version": self.CURRENT_VERSION,

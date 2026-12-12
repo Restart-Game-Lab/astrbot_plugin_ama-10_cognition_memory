@@ -14,8 +14,6 @@ def test_version_is_consistent():
     register = next(d for c in main.body if isinstance(c, ast.ClassDef) for d in c.decorator_list
                     if isinstance(d, ast.Call) and getattr(d.func, "id", None) == "register")
     assert register.args[3].value == metadata["version"]
-    from ama_memory_test_plugin.core.managers.backup_manager import PLUGIN_VERSION
-    assert PLUGIN_VERSION == metadata["version"]
 
 
 def test_schema_and_pages_exist():

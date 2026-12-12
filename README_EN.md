@@ -48,7 +48,7 @@ astrbot_plugin_ama-10_cognition_memory/
 ├── _conf_schema.json       # Plugin config panel schema
 ├── core/
 │   ├── base/               # Base config, constants, exceptions
-│   ├── managers/           # Memory engine, graph memory, sessions, atom lifecycle, backup
+│   ├── managers/           # Memory engine, graph memory, sessions, atom lifecycle
 │   ├── models/             # Memory atom, graph, conversation models
 │   ├── processors/         # Memory extraction/classification, graph extraction, entity resolution, text preprocessing
 │   ├── retrieval/          # BM25 / vector / graph retrieval + RRF fusion
@@ -118,7 +118,6 @@ Configure in the AstrBot plugin management panel, or directly edit the config fi
 | `agent_tools.*` | Agent proactive memory tool switches | — |
 | `graph_memory.*` | Graph memory dual-route retrieval, memory atomization | — |
 | `index_rebuild_settings.*` | Index rebuild batch size and rate limits | — |
-| `backup_settings.*` | Daily automatic backup | — |
 | `forgetting_agent.*` | Automatic cleanup of old memories | — |
 | `migration_settings.*` | Automatic database migration | — |
 
@@ -154,7 +153,7 @@ Before each LLM request, relevant memories are appended as temporary AstrBot use
 
 ## Updating
 
-Before upgrading, stop the plugin and take and verify a PostgreSQL backup. By default, version changes back up the target schema using `pg_dump` and validate the archive with `pg_restore --list`; compatible PostgreSQL client tools must be on PATH. Backup failure stops the upgrade. Daily backups are kept in the plugin data directory under `backups/`. A backup of the `public` schema includes other applications' objects; inspect the archive and restore target before restoring.
+The plugin no longer creates automatic database backups. Before upgrading, arrange external PostgreSQL backups and verify recovery as appropriate. Existing backup files are not deleted.
 
 Reload the plugin after updating. Embedding dimension mismatches fail safely without deleting vectors; retain the original model or plan a backed-up migration. `/lmem rebuild-index` only fills missing vectors and does not switch models. PostgreSQL with pgvector remains the only database backend. This version selectively ports improvements from upstream LivingMemory 2.16.2 (`f6dda70`), not every upstream feature.
 

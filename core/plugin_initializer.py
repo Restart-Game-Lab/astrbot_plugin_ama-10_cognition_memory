@@ -14,7 +14,6 @@ from astrbot.core.provider.provider import EmbeddingProvider, Provider
 from ..storage.conversation_store import ConversationStore
 from .base.config_manager import ConfigManager
 from .base.exceptions import InitializationError, ProviderNotReadyError
-from .managers.backup_manager import BackupManager
 from .managers.conversation_manager import ConversationManager
 from .managers.memory_engine import MemoryEngine
 from .processors.memory_processor import MemoryProcessor
@@ -332,19 +331,8 @@ class PluginInitializer:
             logger.info("PostgreSQL 连接池已初始化")
 
             # schema 自举: 建表 / 补 tsv 列 / 触发器 / 时间列类型修正
-            from ..storage.db_migration import DBMigration, _detect_schema
-            from ..storage.pg_connection import get_pool
+            from ..storage.db_migration import DBMigration
 
-            pool = get_pool()
-            schema = await _detect_schema(pool)
-            backup_manager = BackupManager(self.data_dir, pg_dsn, schema)
-            existing_data = await pool.fetchval(
-                "SELECT to_regclass($1) IS NOT NULL", f"{schema}.documents"
-            )
-            if self.config_manager.get("migration_settings.create_backup", True):
-                # Refuse a version-changing migration when the existing database
-                # cannot be backed up. The version marker is updated only on success.
-                await backup_manager.backup_if_needed_async(existing_data=existing_data)
             migration = DBMigration(str(data_dir_path))
             result = await migration.ensure_schema()
             logger.info(f"PG schema 自举结果: {result.get('message')}")
@@ -505,23 +493,16 @@ class PluginInitializer:
             auto_cleanup_enabled = self.config_manager.get(
                 "forgetting_agent.auto_cleanup_enabled", True
             )
-            backup_enabled = self.config_manager.get("backup_settings.enabled", True)
-            backup_keep_days = self.config_manager.get("backup_settings.keep_days", 7)
-            if self.memory_engine and (decay_rate > 0 or auto_cleanup_enabled or backup_enabled):
+            if self.memory_engine and (decay_rate > 0 or auto_cleanup_enabled):
                 scheduler = DecayScheduler(
                     memory_engine=self.memory_engine,
                     decay_rate=decay_rate,
                     data_dir=self.data_dir,
-                    backup_manager=backup_manager,
-                    backup_enabled=backup_enabled,
-                    backup_keep_days=backup_keep_days,
                 )
                 await scheduler.start()
                 self.decay_scheduler = scheduler
                 logger.info("DecayScheduler 已启动")
 
-            # Persist version only after schema and runtime initialization succeed.
-            backup_manager.write_current_version()
             # 标记初始化完成
             self._initialization_complete = True
             logger.info("AMA-10 Cognition Memory 插件初始化成功。")

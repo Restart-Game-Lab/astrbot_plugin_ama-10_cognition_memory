@@ -17,7 +17,6 @@ from astrbot.api import logger
 from quart import request
 
 from ..storage.pg_connection import get_pool
-from .managers.backup_manager import BackupManager
 
 PLUGIN_NAME = "astrbot_plugin_ama_10_cognition_memory"
 PAGE_API_PREFIX = f"/{PLUGIN_NAME}/page"
@@ -75,12 +74,6 @@ class PluginPageApi:
             self.query_graph,
             ["POST"],
             "AMA-10 Cognition Memory Page graph query",
-        )
-        register(
-            f"{PAGE_API_PREFIX}/backups",
-            self.list_backups,
-            ["GET"],
-            "AMA-10 Cognition Memory Page backup list",
         )
         logger.info(f"[PageAPI] 页面 API 已注册 (前缀: {PAGE_API_PREFIX})")
 
@@ -888,11 +881,3 @@ class PluginPageApi:
                 "memories": memories,
             },
         }
-
-    async def list_backups(self):
-        """列出所有版本备份及其元数据。"""
-        data_dir = self.plugin.initializer.data_dir if self.plugin.initializer else ""
-        if not data_dir:
-            return self._ok({"backups": [], "total": 0})
-        backups = BackupManager.list_backups(data_dir)
-        return self._ok({"backups": backups, "total": len(backups)})

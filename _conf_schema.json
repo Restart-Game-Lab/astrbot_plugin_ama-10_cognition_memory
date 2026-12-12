@@ -314,12 +314,6 @@
         "hint": "PostgreSQL schema 在启动时自动检查并补齐。",
         "type": "bool",
         "default": true
-      },
-      "create_backup": {
-        "description": "迁移前自动备份",
-        "hint": "版本变更时用 pg_dump 备份 PostgreSQL schema；需要安装兼容的 pg_dump 和 pg_restore，备份失败将阻止升级。",
-        "type": "bool",
-        "default": true
       }
     }
   },
@@ -375,25 +369,6 @@
         "hint": "全量向量重建时，失败比例不超过该值才允许切换新索引。0.02 表示最多允许 2% 失败。",
         "type": "float",
         "default": 0.02
-      }
-    }
-  },
-  "backup_settings": {
-    "description": "定期备份",
-    "hint": "每日自动备份记忆数据库，防止数据意外丢失",
-    "type": "object",
-    "items": {
-      "enabled": {
-        "description": "启用每日自动备份",
-        "hint": "每日使用 pg_dump 备份 PostgreSQL schema，需要安装兼容的 pg_dump 和 pg_restore。",
-        "type": "bool",
-        "default": true
-      },
-      "keep_days": {
-        "description": "备份保留天数",
-        "hint": "超过该天数的旧备份文件将被自动删除。默认保留 7 天。",
-        "type": "int",
-        "default": 7
       }
     }
   },

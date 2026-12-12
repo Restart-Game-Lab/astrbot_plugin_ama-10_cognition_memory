@@ -156,10 +156,6 @@
       "auto_migrate": {
         "description": "Auto Migrate",
         "hint": "Automatically detect and upgrade outdated database versions on plugin startup. Recommended to keep enabled."
-      },
-      "create_backup": {
-        "description": "Auto Backup Before Migration",
-        "hint": "Automatically create a backup file before performing database migration to prevent data loss in case of migration failure. Recommended to keep enabled."
       }
     },
     "index_rebuild_settings": {
@@ -196,18 +192,6 @@
       "max_failure_ratio": {
         "description": "Allowed Failure Ratio",
         "hint": "During full vector rebuild, the new index will only be switched if the failure ratio does not exceed this value. 0.02 means up to 2% failure is allowed."
-      }
-    },
-    "backup_settings": {
-      "description": "Periodic Backup",
-      "hint": "Automatically back up the memory database daily to prevent accidental data loss",
-      "enabled": {
-        "description": "Enable Daily Auto Backup",
-        "hint": "Automatically back up the database after daily decay tasks. Recommended to keep enabled."
-      },
-      "keep_days": {
-        "description": "Backup Retention Days",
-        "hint": "Backup files older than this number of days will be automatically deleted. Default is 7 days."
       }
     },
     "forgetting_agent": {

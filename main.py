@@ -131,7 +131,7 @@ class AmaMemoryPlugin(Star):
         """初始化插件"""
         logger.info("[Main] 插件初始化开始")
         try:
-            # PostgreSQL backup and schema setup are performed by the initializer.
+            # PostgreSQL schema setup is performed by the initializer.
             # 执行初始化
             logger.info("[Main] 调用 initializer.initialize()...")
             success = await self.initializer.initialize()
