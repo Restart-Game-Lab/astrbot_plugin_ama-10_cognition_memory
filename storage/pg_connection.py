@@ -42,7 +42,7 @@ async def init_pool(dsn: str, *, min_size: int = 2, max_size: int = 10) -> async
         min_size=min_size,
         max_size=max_size,
         command_timeout=60,
-        init=_init_conn,
+        setup=_init_conn,
     )
     logger.info(f"[PG] 连接池已创建 (min={min_size}, max={max_size}, schema={PG_SCHEMA})")
     # 验证连接可用性

@@ -150,11 +150,25 @@ CREATE EXTENSION IF NOT EXISTS vector;
 
 ### 自动上下文注入
 
-插件在每次 LLM 请求前，自动检索与当前对话相关的记忆并注入到 system prompt 中，无需手动操作。
+插件在每次 LLM 请求前检索相关记忆，以 AstrBot 临时消息追加到用户内容中，不写入持久对话历史。旧注入方式会自动回退到此模式。
 
 ## 更新
 
-执行 `git pull` 更新代码后，在 WebUI 对本插件执行「重载插件」或重启 AstrBot 即可。数据库会在启动时自动迁移（`migration_settings.auto_migrate`），无需手动升级。
+升级前停止插件，使用 PostgreSQL 备份工具备份数据库并验证恢复。插件版本变化时，默认使用 `pg_dump` 备份目标 schema，并用 `pg_restore --list` 检查归档；运行环境须提供与服务端兼容的 `pg_dump` 和 `pg_restore`。备份失败会阻止版本升级，以保护现有数据。每日备份存于插件数据目录 `backups/`，仅清理插件生成的过期 `.dump` 文件。`public` schema 的备份包含该 schema 中其他应用的数据；恢复前请检查归档及目标库，勿覆盖线上数据库。
+
+更新代码后重载插件或重启 AstrBot。向量维度与当前模型不匹配时，插件会停止对应检索/写入并保留旧向量，不会自动清空；先备份数据库，再使用原模型或进行受控迁移。`/lmem rebuild-index` 只补写缺失向量，不会切换模型或覆盖已有向量。此 fork 不提供 SQLite/FAISS 后端。
+
+本版本对照上游 LivingMemory 2.16.2（`f6dda70`），选择性移植与 PostgreSQL 架构兼容的改进；不代表上游所有功能均已同步。当前附带的是适配本 fork API 的上游早期 Dashboard，不包含上游新版 Dashboard 的全部功能。
+
+### CI/CD
+
+部署沿用同目录 SHU、Skland 插件的方式：SSH 登录服务器，用 Git 更新插件目录，再调用 `127.0.0.1` 上的 AstrBot OpenAPI 重载。推送到 `main` 或从 `main` 手动运行 [AstrBot Deploy](.github/workflows/astrbot-deploy.yml) 时，先在临时 PostgreSQL + pgvector 服务上运行项目的 Python 测试，成功后才部署同一个提交。PR 只运行 [CI](.github/workflows/ci.yml)，不会部署。
+
+远端工作区有本地修改、未跟踪文件，或更新不是快进时，部署会中止。不再强制重置或执行 `git clean`。如果目标提交不再是拉取到的 `main` 最新提交，则跳过；旧 ZIP 安装仅在新代码准备好后才移入 `.deploy-backups/`。
+
+仓库 Actions Secrets：`SSH_HOST`、`SSH_USER`、`SSH_PRIVATE_KEY`、`PLUGIN_DIR`（插件根目录）和 `ASTRBOT_API_KEY`（有 `plugin` 权限的 AstrBot `abk_` 密钥，不是模型的 OpenAI 密钥）。可选 `SSH_PORT`（默认 22）、`SSH_PASSPHRASE`、`SSH_FINGERPRINT`（推荐配置）、`ASTRBOT_PORT`（默认 6185）。Git 镜像沿用 `https://ghproxy.net/`，可通过仓库变量 `GIT_MIRROR` 覆盖。
+
+部署前须在 **AstrBot 的运行环境**提供兼容的 `pg_dump` 和 `pg_restore`，并配置 PostgreSQL 备份。CI 不连接生产数据库；OpenAPI 重载成功不代表已验证线上召回或 Dashboard。
 
 ## 许可证
 

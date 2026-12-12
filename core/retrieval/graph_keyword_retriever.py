@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from astrbot.api import logger
+
 from ...storage.graph_store import GraphStore
 from ..processors.text_processor import TextProcessor
 
@@ -51,12 +53,16 @@ class GraphKeywordRetriever:
         escaped_tokens = ['"' + token.replace('"', '""') + '"' for token in tokens]
         fts_query = " OR ".join(escaped_tokens)
 
-        direct_hits = await self.graph_store.search_entries_by_bm25(
-            fts_query=fts_query,
-            limit=max(limit * 3, 12),
-            session_id=session_id,
-            persona_id=persona_id,
-        )
+        try:
+            direct_hits = await self.graph_store.search_entries_by_bm25(
+                fts_query=fts_query,
+                limit=max(limit * 3, 12),
+                session_id=session_id,
+                persona_id=persona_id,
+            )
+        except Exception as exc:
+            logger.warning(f"图全文检索失败，继续节点扩展: {exc}")
+            direct_hits = []
         matched_nodes = await self.graph_store.search_nodes_by_tokens(
             tokens=tokens,
             limit=max(limit * 3, 12),

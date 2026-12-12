@@ -23,7 +23,8 @@ class GraphStore:
         """创建 PostgreSQL 数据库连接。"""
         pool = get_pool()
         async with PgContextManager(pool) as pg_conn:
-            yield pg_conn
+            async with pg_conn._conn.transaction():
+                yield pg_conn
 
     @staticmethod
     def _now() -> datetime:
@@ -140,12 +141,7 @@ class GraphStore:
         edge: GraphEdge,
         node_key_to_id: dict[str, int],
     ) -> int:
-        """Insert or update one graph edge and return its identifier.
-
-        Uses semantic_edge_key for cross-memory merging:
-        when the same semantic edge already exists (from a different memory),
-        confidence is updated via EMA and weight accumulates evidence.
-        """
+        """Insert or update an edge owned by one source memory."""
         source_node_id = node_key_to_id[edge.source_key]
         target_node_id = node_key_to_id[edge.target_key]
         now = self._now()
@@ -175,36 +171,6 @@ class GraphStore:
                 await db.commit()
                 return int(row[0])
 
-            # Cross-memory semantic merge: find same relation between same nodes
-            semantic_cursor = await db.execute(
-                """
-                SELECT id, confidence, weight FROM graph_edges
-                WHERE source_node_id = ? AND target_node_id = ?
-                  AND relation_type = ?
-                ORDER BY id ASC LIMIT 1
-                """,
-                (source_node_id, target_node_id, edge.relation_type),
-            )
-            semantic_row = await semantic_cursor.fetchone()
-
-            if semantic_row:
-                existing_id = int(semantic_row[0])
-                old_conf = float(semantic_row[1] or 0.8)
-                old_weight = float(semantic_row[2] or 1.0)
-                # EMA: new confidence contributes 30%
-                merged_confidence = old_conf * 0.7 + edge.confidence * 0.3
-                merged_weight = old_weight + 0.15
-                await db.execute(
-                    """
-                    UPDATE graph_edges
-                    SET confidence = ?, weight = ?, updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (merged_confidence, merged_weight, await self._time_value("graph_edges", "updated_at", now), existing_id),
-                )
-                await db.commit()
-                return existing_id
-
             cursor = await db.execute(
                 """
                 INSERT INTO graph_edges(
@@ -212,6 +178,10 @@ class GraphStore:
                     source_memory_id, weight, confidence, status,
                     metadata, created_at, updated_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (edge_key) DO UPDATE SET
+                    weight = EXCLUDED.weight, confidence = EXCLUDED.confidence,
+                    status = EXCLUDED.status, metadata = EXCLUDED.metadata,
+                    updated_at = EXCLUDED.updated_at
                 RETURNING id
                 """,
                 (
@@ -344,6 +314,7 @@ class GraphStore:
                     entry_ids,
                 )
 
+            await self._preserve_shared_edges(db, [source_memory_id])
             await db.execute(
                 "DELETE FROM graph_edges WHERE source_memory_id = ?",
                 (source_memory_id,),
@@ -399,6 +370,7 @@ class GraphStore:
                     entry_ids,
                 )
 
+            await self._preserve_shared_edges(db, source_memory_ids)
             await db.execute(
                 f"DELETE FROM graph_edges WHERE source_memory_id IN ({memory_placeholders})",
                 source_memory_ids,
@@ -417,6 +389,46 @@ class GraphStore:
             )
             await db.commit()
         return result
+
+    async def _preserve_shared_edges(self, db, source_memory_ids: list[int]) -> None:
+        """Move legacy shared-edge references to edges owned by their survivors."""
+        placeholders = ",".join("?" * len(source_memory_ids))
+        cursor = await db.execute(
+            f"""
+            SELECT DISTINCT edge.id, entry.source_memory_id, source.node_key,
+                   target.node_key, edge.relation_type, edge.source_node_id,
+                   edge.target_node_id
+            FROM graph_edges edge
+            JOIN graph_entries entry ON entry.edge_id = edge.id
+            JOIN graph_nodes source ON source.id = edge.source_node_id
+            JOIN graph_nodes target ON target.id = edge.target_node_id
+            WHERE edge.source_memory_id IN ({placeholders})
+              AND entry.source_memory_id NOT IN ({placeholders})
+            """,
+            (*source_memory_ids, *source_memory_ids),
+        )
+        for row in await cursor.fetchall():
+            old_id, owner, source_key, target_key, relation, source_id, target_id = row
+            edge_key = f"{source_key}|{relation}|{target_key}|{owner}"
+            now = self._now()
+            cursor = await db.execute(
+                """
+                INSERT INTO graph_edges (edge_key, source_node_id, target_node_id,
+                    relation_type, source_memory_id, weight, confidence, status,
+                    metadata, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, 1.0, 0.8, 'active', '{}'::jsonb, ?, ?)
+                ON CONFLICT (edge_key) DO UPDATE SET edge_key = EXCLUDED.edge_key
+                RETURNING id
+                """,
+                (edge_key, source_id, target_id, relation, owner,
+                 await self._time_value("graph_edges", "created_at", now),
+                 await self._time_value("graph_edges", "updated_at", now)),
+            )
+            new_id = int((await cursor.fetchone())[0])
+            await db.execute(
+                "UPDATE graph_entries SET edge_id = ? WHERE edge_id = ? AND source_memory_id = ?",
+                (new_id, old_id, owner),
+            )
 
     async def search_entries_by_bm25(
         self,
@@ -443,7 +455,7 @@ class GraphStore:
         tokens = [t.strip('"') for t in fts_query.split(" OR ") if t.strip('"')]
         if not tokens:
             return []
-        ts_query = " | ".join(tokens)
+        ts_query = " OR ".join(tokens)
 
         filters: list[str] = []
         params: list[Any] = [ts_query]
@@ -462,9 +474,9 @@ class GraphStore:
         sql = f"""
             SELECT id, source_memory_id, content, metadata,
                    entry_type, relation_type, session_id, persona_id,
-                   ts_rank(tsv, to_tsquery('simple', $1)) AS score
+                   ts_rank(tsv, websearch_to_tsquery('simple', $1)) AS score
             FROM graph_entries
-            WHERE tsv @@ to_tsquery('simple', $1) {where_extra}
+            WHERE tsv @@ websearch_to_tsquery('simple', $1) {where_extra}
             ORDER BY score DESC
             LIMIT ${idx}
         """

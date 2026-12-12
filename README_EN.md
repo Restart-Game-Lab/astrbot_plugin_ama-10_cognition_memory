@@ -150,11 +150,17 @@ The plugin registers two tools with the LLM:
 
 ### Automatic Context Injection
 
-Before each LLM request, the plugin automatically retrieves memories relevant to the current conversation and injects them into the system prompt — no manual action needed.
+Before each LLM request, relevant memories are appended as temporary AstrBot user content and are not persisted in conversation history. Legacy injection modes fall back to this mode.
 
 ## Updating
 
-Run `git pull` to update the code, then select "Reload Plugin" for this plugin in the WebUI or restart AstrBot. The database is migrated automatically at startup (`migration_settings.auto_migrate`) — no manual upgrade needed.
+Before upgrading, stop the plugin and take and verify a PostgreSQL backup. By default, version changes back up the target schema using `pg_dump` and validate the archive with `pg_restore --list`; compatible PostgreSQL client tools must be on PATH. Backup failure stops the upgrade. Daily backups are kept in the plugin data directory under `backups/`. A backup of the `public` schema includes other applications' objects; inspect the archive and restore target before restoring.
+
+Reload the plugin after updating. Embedding dimension mismatches fail safely without deleting vectors; retain the original model or plan a backed-up migration. `/lmem rebuild-index` only fills missing vectors and does not switch models. PostgreSQL with pgvector remains the only database backend. This version selectively ports improvements from upstream LivingMemory 2.16.2 (`f6dda70`), not every upstream feature.
+
+### CI/CD
+
+Pull requests run the project’s Python tests against a disposable PostgreSQL + pgvector service. A push to `main` or a manual deploy from `main` runs the same tests, then checks out the tested commit over SSH and reloads the plugin through AstrBot’s local OpenAPI. See [deployment configuration](README.md#cicd) for the required Actions secrets.
 
 ## License
 

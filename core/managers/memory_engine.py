@@ -296,6 +296,7 @@ class MemoryEngine:
         k: int = 5,
         session_id: str | None = None,
         persona_id: str | None = None,
+        reinforce: bool = True,
     ) -> list[HybridResult]:
         """
         检索相关记忆
@@ -336,9 +337,10 @@ class MemoryEngine:
                 query, k, session_id, persona_id
             )
 
-        # 异步更新访问时间(不阻塞返回)
-        for result in results:
-            self._create_tracked_task(self._update_access_time_internal(result.doc_id))
+        # Passive prompt injection must not reinforce every recalled memory.
+        if reinforce:
+            for result in results:
+                self._create_tracked_task(self._update_access_time_internal(result.doc_id))
 
         return results
 
@@ -535,8 +537,11 @@ class MemoryEngine:
             logger.error("混合检索器未初始化")
             return False
         success = await self.hybrid_retriever.delete_memory(memory_id)
-        if success and self.graph_memory_manager is not None:
-            await self.graph_memory_manager.delete_memory(memory_id)
+        if success:
+            if self.graph_memory_manager is not None:
+                await self.graph_memory_manager.delete_memory(memory_id)
+            if self.atom_store is not None:
+                await self.atom_store.delete_by_parent(memory_id)
         return success
 
     async def rebuild_graph_index(self) -> dict[str, int]:
@@ -803,63 +808,12 @@ class MemoryEngine:
             logger.error("[批量删除] 数据库连接未初始化")
             return 0
 
+        # Reuse the single-memory deletion path so graph artifacts and atoms
+        # receive the same ownership-safe cleanup; no SQLite FTS table exists.
         total_deleted = 0
-        sql_batch_size = 200
-
-        for i in range(0, len(memory_ids), sql_batch_size):
-            batch = memory_ids[i : i + sql_batch_size]
-            placeholders = ",".join("?" * len(batch))
-
-            # 1. Batch delete from BM25 FTS
-            await self._execute_with_retry(
-                lambda: self.db_connection.execute(
-                    f"DELETE FROM livingmemory_memories_fts WHERE doc_id IN ({placeholders})",
-                    batch,
-                ),
-                "FTS 删除",
-            )
-
-            # 2. Look up UUIDs and delete from vector DB
-            cursor = await self._execute_with_retry(
-                lambda: self.db_connection.execute(
-                    f"SELECT id, doc_id FROM documents WHERE id IN ({placeholders})",
-                    batch,
-                ),
-                "UUID 查询",
-            )
-            uuid_rows = await cursor.fetchall()
-            for row in uuid_rows:
-                uuid_doc_id = row["doc_id"]
-                if uuid_doc_id:
-                    try:
-                        await self.vec_db.delete(uuid_doc_id)
-                    except Exception:
-                        logger.debug(
-                            f"[批量删除] 向量删除失败 (id={row['id']})",
-                            exc_info=True,
-                        )
-
-            # 3. Batch delete from documents table
-            await self._execute_with_retry(
-                lambda: self.db_connection.execute(
-                    f"DELETE FROM documents WHERE id IN ({placeholders})",
-                    batch,
-                ),
-                "documents 删除",
-            )
-            await self._execute_with_retry(
-                lambda: self.db_connection.commit(),
-                "事务提交",
-            )
-
-            # 4. Batch delete graph artifacts
-            if self.graph_memory_manager is not None:
-                await self.graph_memory_manager.batch_delete_memories(batch)
-
-            total_deleted += len(batch)
-
-        if total_deleted:
-            logger.info(f"[批量删除] 共删除 {total_deleted} 条记忆")
+        for memory_id in dict.fromkeys(memory_ids):
+            if await self.delete_memory(memory_id):
+                total_deleted += 1
         return total_deleted
 
     async def cleanup_old_memories(

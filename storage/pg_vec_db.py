@@ -61,77 +61,34 @@ class PgVecDB(BaseVecDB):
         pass  # 表结构由迁移脚本创建
 
     async def _ensure_vector_dimension(self, pool, table: str) -> None:
-        """确保向量表列的维度与当前 embedding 模型匹配。
-
-        历史场景: embedding 模型曾为 2560 维（旧表 vector(2560)），
-        当前模型为 1024 维。pgvector 列类型固定后，插入不同维度向量
-        会报 "different vector dimensions 1024 and 2560"。
-
-        处理策略（安全）:
-          1. 若表列维度与当前模型不同，先清空该表全部向量
-             （旧模型向量对当前模型无意义，检索时也会因维度报错）
-          2. 动态重建列类型为当前维度（ALTER COLUMN TYPE vector(dim)）
-             —— 表空后执行是 O(1) 的 catalog 操作
-        """
-        try:
-            row = await pool.fetchrow(
-                """
-                SELECT atttypmod
-                FROM pg_attribute a
-                JOIN pg_class c ON c.oid = a.attrelid
-                JOIN pg_namespace n ON n.oid = c.relnamespace
-                WHERE n.nspname = ANY(current_schemas(false))
-                  AND c.relname = $1 AND a.attname = 'embedding'
-                """,
-                table,
+        """检查 pgvector 维度；不匹配时失败，绝不自动清空或修改现有向量。"""
+        if table not in {"documents_vec", "graph_documents_vec"}:
+            raise ValueError(f"不支持的向量表: {table}")
+        row = await pool.fetchrow(
+            """
+            SELECT atttypmod FROM pg_attribute
+            WHERE attrelid = to_regclass($1) AND attname = 'embedding'
+              AND NOT attisdropped
+            """,
+            table,
+        )
+        if row is None:
+            raise RuntimeError(f"向量表 {table} 或 embedding 列不存在")
+        # pgvector's typmod is the dimension itself, not dimension + 4.
+        current_dim = int(row["atttypmod"])
+        if current_dim == -1:
+            mismatch = await pool.fetchval(
+                f"SELECT EXISTS (SELECT 1 FROM {table} "
+                "WHERE embedding IS NOT NULL AND vector_dims(embedding) <> $1)",
+                self.dimension,
             )
-            if not row or row["atttypmod"] is None:
-                return  # 表不存在或无 embedding 列 → 跳过
-            atttypmod = int(row["atttypmod"])
-            if atttypmod == -1:
-                # atttypmod == -1: 列声明为无维度约束的 vector（如 `embedding vector` 不带括号）。
-                # 维度由数据决定，且 pgvector 会按“首个插入向量”锁定维度——
-                # 若历史数据为旧模型维度，后续插入新维度向量仍会报错。
-                # 因此先检测表内现有数据维度，再决定是否升级/清空。
-                try:
-                    # 兼容方式提取向量维度: vector -> real[] -> 数组长度
-                    data_dim = await pool.fetchval(
-                        f"SELECT array_length(embedding::real[], 1) FROM {table} LIMIT 1"
-                    )
-                except Exception:
-                    data_dim = None
-                if data_dim is not None and data_dim != self.dimension:
-                    logger.warning(
-                        f"[PgVecDB] 向量表 {table} 现有数据维度 {data_dim} 与当前模型 "
-                        f"{self.dimension} 不一致，清空旧维度向量并重建列类型"
-                    )
-                    await pool.execute(f"DELETE FROM {table}")
-                else:
-                    logger.info(
-                        f"[PgVecDB] 向量表 {table} 列为无维度约束 vector，"
-                        f"升级为 vector({self.dimension})"
-                    )
-                await pool.execute(
-                    f"ALTER TABLE {table} ALTER COLUMN embedding TYPE vector({self.dimension})"
-                )
-                self._dim_checked = True
-                return
-            current_dim = atttypmod - 4
-            if current_dim == self.dimension:
-                return  # 维度一致，无需处理
-
-            logger.warning(
-                f"[PgVecDB] 向量表 {table} 列维度 {current_dim} 与当前模型 "
-                f"{self.dimension} 不一致，清空旧维度向量并重建列类型"
+        else:
+            mismatch = current_dim != self.dimension
+        if mismatch:
+            raise RuntimeError(
+                f"向量表 {table} 的维度与当前模型维度 {self.dimension} 不一致；"
+                "已保留原有向量。请先备份数据库，再使用原模型或执行受控迁移。"
             )
-            # 清空向量（保留 documents 中的文本，仅删向量）
-            await pool.execute(f"DELETE FROM {table}")
-            await pool.execute(
-                f"ALTER TABLE {table} ALTER COLUMN embedding TYPE vector({self.dimension})"
-            )
-            logger.info(f"[PgVecDB] 向量表 {table} 已重建为 dimension={self.dimension}")
-        except Exception as e:
-            logger.warning(f"[PgVecDB] 向量维度检查失败（忽略）: {e}")
 
     async def insert(
         self,
@@ -144,28 +101,30 @@ class PgVecDB(BaseVecDB):
         metadata = metadata or {}
         logger.debug(f"[PgVecDB] insert: doc_id={str_id}, content_len={len(content)}")
 
+        if not self._dim_checked:
+            await self._ensure_vector_dimension(pool, self.vec_table)
+            self._dim_checked = True
+        # Only the embedding input is truncated; retain the complete memory text.
+        vec = await self._get_embedding(content[:4000])
+        if len(vec) != self.dimension:
+            raise RuntimeError(f"Embedding 维度 {len(vec)} 与配置 {self.dimension} 不一致")
         async with pool.acquire() as conn:
-            row = await conn.fetchrow(
-                f"INSERT INTO {self.doc_table} (doc_id, text, metadata) "
-                "VALUES ($1, $2, $3::jsonb) RETURNING id",
-                str_id,
-                content,
-                json.dumps(metadata, ensure_ascii=False),
-            )
-            int_id = row["id"]
-
-            vec = await self._get_embedding(content)
-            # 插入前确保向量列维度匹配（首次调用时执行一次）
-            if not getattr(self, "_dim_checked", False):
-                await self._ensure_vector_dimension(pool, self.vec_table)
-                self._dim_checked = True
-            await conn.execute(
-                f"INSERT INTO {self.vec_table} (doc_id, embedding) "
-                "VALUES ($1, $2::vector)",
-                int_id,
-                self._vec_to_str(vec),
-            )
-            return int_id
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    f"INSERT INTO {self.doc_table} (doc_id, text, metadata) "
+                    "VALUES ($1, $2, $3::jsonb) RETURNING id",
+                    str_id,
+                    content,
+                    json.dumps(metadata, ensure_ascii=False),
+                )
+                int_id = row["id"]
+                await conn.execute(
+                    f"INSERT INTO {self.vec_table} (doc_id, embedding) "
+                    "VALUES ($1, $2::vector)",
+                    int_id,
+                    self._vec_to_str(vec),
+                )
+                return int_id
 
     async def insert_batch(
         self,
@@ -208,6 +167,8 @@ class PgVecDB(BaseVecDB):
         batch_size: int = 100,
     ) -> None:
         """批量插入向量（用于索引重建）"""
+        if len(int_ids) != len(vectors) or any(len(vec) != self.dimension for vec in vectors):
+            raise ValueError("向量数量或维度不匹配，未写入数据")
         pool = get_pool()
         # 索引重建场景同样需要维度预检
         if not getattr(self, "_dim_checked", False):
@@ -231,6 +192,7 @@ class PgVecDB(BaseVecDB):
 
     # ---- 类级共享 embedding 缓存（跨所有 PgVecDB 实例共享，避免同次召回重复 API 调用）----
     _shared_cache_query: str | None = None
+    _shared_cache_provider: object | None = None
     _shared_cache_embedding: list[float] | None = None
     _shared_cache_ts: float = 0.0
     _shared_cache_lock: asyncio.Lock | None = None  # 延迟初始化，避免模块加载时无事件循环
@@ -254,9 +216,11 @@ class PgVecDB(BaseVecDB):
         if query_embedding is not None:
             return query_embedding
         now = _time.time()
-        # 快速路径：无锁读
+        provider = self._current_provider
+        # The same query from a different model/provider must not reuse a vector.
         if (
             PgVecDB._shared_cache_query == query
+            and PgVecDB._shared_cache_provider is provider
             and PgVecDB._shared_cache_embedding is not None
             and (now - PgVecDB._shared_cache_ts) < PgVecDB._CACHE_TTL
         ):
@@ -267,6 +231,7 @@ class PgVecDB(BaseVecDB):
             now2 = _time.time()
             if (
                 PgVecDB._shared_cache_query == query
+                and PgVecDB._shared_cache_provider is provider
                 and PgVecDB._shared_cache_embedding is not None
                 and (now2 - PgVecDB._shared_cache_ts) < PgVecDB._CACHE_TTL
             ):
@@ -274,6 +239,7 @@ class PgVecDB(BaseVecDB):
                 return PgVecDB._shared_cache_embedding
             vec = await self._get_embedding(query)
             PgVecDB._shared_cache_query = query
+            PgVecDB._shared_cache_provider = provider
             PgVecDB._shared_cache_embedding = vec
             PgVecDB._shared_cache_ts = _time.time()
             return vec
@@ -296,16 +262,9 @@ class PgVecDB(BaseVecDB):
         vec = await self._resolve_embedding(query, query_embedding)
         logger.debug(f"[PgVecDB] retrieve: embedding 维度={len(vec)}")
 
-        # 查询向量维度需与列匹配；不匹配时自动重铸列（清空旧向量）
-        if not getattr(self, "_dim_checked", False):
-            await self._ensure_vector_dimension(pool, self.vec_table)
-            self._dim_checked = True
-        elif len(vec) != self.dimension:
-            logger.warning(
-                f"[PgVecDB] 查询向量维度 {len(vec)} 与配置 {self.dimension} 不一致，"
-                "尝试以实际维度重建向量列"
-            )
-            self._dim_checked = False
+        if len(vec) != self.dimension:
+            raise RuntimeError(f"查询向量维度 {len(vec)} 与配置 {self.dimension} 不一致")
+        if not self._dim_checked:
             await self._ensure_vector_dimension(pool, self.vec_table)
             self._dim_checked = True
 
@@ -363,19 +322,20 @@ class PgVecDB(BaseVecDB):
     async def delete(self, doc_id: str) -> bool:
         pool = get_pool()
         async with pool.acquire() as conn:
-            row = await conn.fetchrow(
-                f"SELECT id FROM {self.doc_table} WHERE doc_id = $1", doc_id
-            )
-            if not row:
-                return False
-            int_id = row["id"]
-            await conn.execute(
-                f"DELETE FROM {self.vec_table} WHERE doc_id = $1", int_id
-            )
-            await conn.execute(
-                f"DELETE FROM {self.doc_table} WHERE id = $1", int_id
-            )
-            return True
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    f"SELECT id FROM {self.doc_table} WHERE doc_id = $1 FOR UPDATE", doc_id
+                )
+                if not row:
+                    return False
+                int_id = row["id"]
+                await conn.execute(
+                    f"DELETE FROM {self.vec_table} WHERE doc_id = $1", int_id
+                )
+                await conn.execute(
+                    f"DELETE FROM {self.doc_table} WHERE id = $1", int_id
+                )
+                return True
 
     async def close(self) -> None:
         pass  # 连接池由 pg_connection 管理

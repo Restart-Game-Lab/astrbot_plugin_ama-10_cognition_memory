@@ -19,9 +19,9 @@ from .core.base.config_manager import ConfigManager
 from .core.i18n_backend import init as i18n_init, t
 from .core.command_handler import CommandHandler
 from .core.event_handler import EventHandler
-from .core.managers.backup_manager import BackupManager
 from .core.plugin_initializer import PluginInitializer
 from .core.tools import MemoryMemorizeTool, MemorySearchTool
+from .core.validators.index_validator import IndexValidator
 
 _MIN_ASTRBOT_VERSION = "4.24.2"
 
@@ -49,7 +49,7 @@ if _parse_version(_CURRENT_ASTRBOT_VERSION) < _parse_version(_MIN_ASTRBOT_VERSIO
     "AMA-10 Cognition Memory",
     "preca-hoshino",
     "An intelligent long-term memory plugin with a dynamic lifecycle for AstrBot.",
-    "2.3.1",
+    "3.1.0",
     "https://github.com/Restart-Game-Lab/astrbot_plugin_ama-10_cognition_memory",
 )
 class AmaMemoryPlugin(Star):
@@ -61,9 +61,6 @@ class AmaMemoryPlugin(Star):
 
         # 获取插件数据目录
         data_dir = str(StarTools.get_data_dir())
-
-        # 版本变更时自动备份数据（延迟到异步初始化阶段执行，避免 __init__ 中同步 I/O 阻塞）
-        self._backup_manager = BackupManager(data_dir)
 
         # 初始化配置管理器
         self.config_manager = ConfigManager(config)
@@ -82,13 +79,17 @@ class AmaMemoryPlugin(Star):
         self._background_tasks: set[asyncio.Task] = set()
         self._component_init_lock = asyncio.Lock()
         self._llm_tools_registered = False
+        self._init_started = False
         self._terminating = False
 
         self.page_api = None
 
+    async def initialize(self) -> None:
+        """AstrBot activation hook; keep provider-dependent work in the background."""
+        if self._init_started or self._terminating:
+            return
+        self._init_started = True
         self._register_official_page_api_if_available()
-
-        # 启动非阻塞的初始化任务
         self._create_tracked_task(self._initialize_plugin())
 
     def _register_official_page_api_if_available(self) -> None:
@@ -130,9 +131,7 @@ class AmaMemoryPlugin(Star):
         """初始化插件"""
         logger.info("[Main] 插件初始化开始")
         try:
-            # 版本变更时自动备份数据（在任何数据库操作之前，通过线程池避免阻塞事件循环）
-            await self._backup_manager.backup_if_needed_async()
-
+            # PostgreSQL backup and schema setup are performed by the initializer.
             # 执行初始化
             logger.info("[Main] 调用 initializer.initialize()...")
             success = await self.initializer.initialize()
@@ -190,7 +189,7 @@ class AmaMemoryPlugin(Star):
                     config_manager=self.config_manager,
                     memory_engine=self.initializer.memory_engine,
                     conversation_manager=self.initializer.conversation_manager,
-                    index_validator=None,
+                    index_validator=IndexValidator(self.initializer.vec_db),
                     memory_processor=self.initializer.memory_processor,
                     initialization_status_callback=self._get_initialization_status_message,
                 )

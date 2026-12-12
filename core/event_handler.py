@@ -243,10 +243,10 @@ class EventHandler:
                             session_id, max_messages=5
                         )
                         if recent_messages and len(recent_messages) > 1:
-                            # recent_messages 按 timestamp DESC 排列（最新在前）
-                            # 跳过索引0（当前消息），取后续消息作为扩展上下文
+                            # ConversationManager returns chronological order;
+                            # the current message is the last item.
                             context_parts = []
-                            for msg in reversed(recent_messages[1:]):
+                            for msg in recent_messages[:-1]:
                                 content = msg.get("content", "")
                                 if content and content.strip():
                                     context_parts.append(content.strip())
@@ -272,6 +272,7 @@ class EventHandler:
                     k=self.config_manager.get("recall_engine.top_k", 5),
                     session_id=recall_session_id,
                     persona_id=recall_persona_id,
+                    reinforce=False,
                 )
 
                 if recalled_memories:
@@ -303,11 +304,8 @@ class EventHandler:
                     configured_method = self.config_manager.get(
                         "recall_engine.injection_method", "extra_user_content"
                     )
-                    provider = None
-                    if configured_method == "fake_tool_call":
-                        provider = self.context.get_using_provider(session_id)
                     injection_method, fallback_reason = self._injection_adapter.resolve(
-                        provider, configured_method
+                        None, configured_method
                     )
                     if fallback_reason:
                         logger.warning(
@@ -831,180 +829,19 @@ class EventHandler:
     def _remove_injected_memories_from_context(
         self, req: ProviderRequest, session_id: str
     ) -> int:
-        """从对话历史、system_prompt和prompt中删除之前注入的记忆片段"""
-
-        removed_count = 0
-        pattern = _INJECTION_CLEANUP_PATTERN
-
-        try:
-            # 清理 system_prompt（兼容旧版本注入残留）
-            if hasattr(req, "system_prompt") and req.system_prompt:
-                if isinstance(req.system_prompt, str):
-                    original_prompt = req.system_prompt
-                    if (
-                        MEMORY_INJECTION_HEADER in original_prompt
-                        and MEMORY_INJECTION_FOOTER in original_prompt
-                    ):
-                        cleaned_prompt = pattern.sub("", original_prompt)
-                        cleaned_prompt = re.sub(
-                            r"\n{3,}", "\n\n", cleaned_prompt
-                        ).strip()
-                        req.system_prompt = cleaned_prompt
-
-                        if cleaned_prompt != original_prompt:
-                            removed_count += 1
-                            logger.debug(
-                                f"[{session_id}] 从system_prompt中清理记忆片段 "
-                                f"(原长度={len(original_prompt)}, 新长度={len(cleaned_prompt)})"
-                            )
-
-            # 清理 extra_user_content_parts（处理 extra_user_content 注入方式）
-            if hasattr(req, "extra_user_content_parts") and req.extra_user_content_parts:
-                kept_parts = []
-                for part in req.extra_user_content_parts:
-                    text = getattr(part, "text", "")
-                    if isinstance(text, str) and (
-                        MEMORY_INJECTION_HEADER in text
-                        and MEMORY_INJECTION_FOOTER in text
-                    ):
-                        removed_count += 1
-                        logger.debug(
-                            f"[{session_id}] 从extra_user_content_parts中清理记忆片段"
-                        )
-                        continue
-                    kept_parts.append(part)
-                req.extra_user_content_parts = kept_parts
-
-            # 清理 prompt（处理 user_message_before/after 注入方式）
-            if hasattr(req, "prompt") and req.prompt:
-                if isinstance(req.prompt, str):
-                    original_prompt = req.prompt
-                    if (
-                        MEMORY_INJECTION_HEADER in original_prompt
-                        and MEMORY_INJECTION_FOOTER in original_prompt
-                    ):
-                        cleaned_prompt = pattern.sub("", original_prompt)
-                        cleaned_prompt = re.sub(
-                            r"\n{3,}", "\n\n", cleaned_prompt
-                        ).strip()
-                        req.prompt = cleaned_prompt
-
-                        if cleaned_prompt != original_prompt:
-                            removed_count += 1
-                            logger.debug(
-                                f"[{session_id}] 从req.prompt中清理记忆片段 "
-                                f"(原长度={len(original_prompt)}, 新长度={len(cleaned_prompt)})"
-                            )
-
-            # 清理对话历史
-            if hasattr(req, "contexts") and req.contexts:
-                filtered_contexts = []
-
-                for _, msg in enumerate(req.contexts):
-                    # 处理三种格式:
-                    # 1. 字符串格式: "user: xxx"
-                    # 2. 字典+字符串内容: {"role": "user", "content": "xxx"}
-                    # 3. 字典+列表内容 (多模态): {"role": "user", "content": [{"type": "text", "text": "xxx"}]}
-
-                    if isinstance(msg, str):
-                        # 格式1: 字符串
-                        content = msg
-                    elif isinstance(msg, dict):
-                        content = msg.get("content", "")
-
-                        # 格式2和3: 字典
-                        if not isinstance(content, (str, list)):
-                            # 未知content类型,保留原消息
-                            filtered_contexts.append(msg)
-                            continue
-                    else:
-                        # 未知msg类型,保留原消息
-                        filtered_contexts.append(msg)
-                        continue
-
-                    # 处理字符串内容
-                    if isinstance(content, str):
-                        has_header = MEMORY_INJECTION_HEADER in content
-                        has_footer = MEMORY_INJECTION_FOOTER in content
-
-                        if has_header and has_footer:
-                            cleaned_content = pattern.sub("", content).strip()
-                            cleaned_content = re.sub(r"\n{3,}", "\n\n", cleaned_content)
-
-                            if not cleaned_content:
-                                removed_count += 1
-                                continue
-
-                            if cleaned_content != content:
-                                removed_count += 1
-                                if isinstance(msg, str):
-                                    filtered_contexts.append(cleaned_content)
-                                else:
-                                    msg_copy = msg.copy()
-                                    msg_copy["content"] = cleaned_content
-                                    filtered_contexts.append(msg_copy)
-                                continue
-
-                    # 处理列表内容 (多模态格式)
-                    elif isinstance(content, list):
-                        cleaned_parts = []
-                        has_changes = False
-
-                        for part in content:
-                            if isinstance(part, dict) and part.get("type") == "text":
-                                text = part.get("text", "")
-                                if isinstance(text, str):
-                                    has_header = MEMORY_INJECTION_HEADER in text
-                                    has_footer = MEMORY_INJECTION_FOOTER in text
-
-                                    if has_header and has_footer:
-                                        cleaned_text = pattern.sub("", text).strip()
-                                        cleaned_text = re.sub(
-                                            r"\n{3,}", "\n\n", cleaned_text
-                                        )
-
-                                        # 如果清理后为空,跳过这个part
-                                        if not cleaned_text:
-                                            has_changes = True
-                                            continue
-
-                                        # 如果清理后有内容,保留清理后的part
-                                        if cleaned_text != text:
-                                            has_changes = True
-                                            removed_count += 1
-                                            part_copy = part.copy()
-                                            part_copy["text"] = cleaned_text
-                                            cleaned_parts.append(part_copy)
-                                            continue
-
-                            cleaned_parts.append(part)
-
-                        # 如果整个content清理后为空,跳过整条消息
-                        if not cleaned_parts:
-                            removed_count += 1
-                            continue
-
-                        # 如果有修改,保存清理后的消息
-                        if has_changes:
-                            msg_copy = msg.copy()
-                            msg_copy["content"] = cleaned_parts
-                            filtered_contexts.append(msg_copy)
-                            continue
-
-                    # 未匹配到记忆标记,保留原消息
-                    filtered_contexts.append(msg)
-
-                req.contexts = filtered_contexts
-
-            if removed_count > 0:
-                logger.info(
-                    f"[{session_id}] 成功清理旧记忆片段，共删除 {removed_count} 处注入内容"
-                )
-
-        except Exception as e:
-            logger.error(f"[{session_id}] 删除注入记忆时发生错误: {e}", exc_info=True)
-
-        return removed_count
+        """Remove only our marked temporary parts; never rewrite user messages."""
+        parts = getattr(req, "extra_user_content_parts", None)
+        if not parts:
+            return 0
+        kept = []
+        for part in parts:
+            text = getattr(part, "text", "")
+            if (getattr(part, "_no_save", False) and isinstance(text, str)
+                and MEMORY_INJECTION_HEADER in text and MEMORY_INJECTION_FOOTER in text):
+                continue
+            kept.append(part)
+        req.extra_user_content_parts = kept
+        return len(parts) - len(kept)
 
     def _remove_fake_tool_call_from_context(
         self, req: ProviderRequest, session_id: str

@@ -82,6 +82,9 @@ class HybridRetriever:
 
         # MMR 多样性参数
         self.mmr_lambda = self.config.get("mmr_lambda", 0.7)  # 相关性 vs 多样性权衡
+        self.fusion_mode = self.config.get("fusion_mode", "score")
+        self.fusion_bm25_weight = float(self.config.get("fusion_bm25_weight", 0.5))
+        self.fusion_agreement_bonus = float(self.config.get("fusion_agreement_bonus", 0.25))
 
     async def add_memory(
         self, content: str, metadata: dict[str, Any] | None = None
@@ -144,6 +147,9 @@ class HybridRetriever:
         if not query or not query.strip():
             return []
 
+        # Fetch a wider candidate pool before fusion and re-ranking (#305).
+        candidate_k = max(k * 3, 20)
+        timeout = float(self.config.get("retrieval_timeout_seconds", 10.0))
         # 1. 并行执行两路检索
         bm25_results = None
         vector_results = None
@@ -153,8 +159,8 @@ class HybridRetriever:
         try:
             # 使用asyncio.gather并行执行
             results = await asyncio.gather(
-                self.bm25_retriever.search(query, k, session_id, persona_id),
-                self.vector_retriever.search(query, k, session_id, persona_id, query_embedding=query_embedding),
+                asyncio.wait_for(self.bm25_retriever.search(query, candidate_k, session_id, persona_id), timeout),
+                asyncio.wait_for(self.vector_retriever.search(query, candidate_k, session_id, persona_id, query_embedding=query_embedding), timeout),
                 return_exceptions=True,
             )
 
@@ -176,7 +182,7 @@ class HybridRetriever:
             if self.fallback_enabled:
                 try:
                     bm25_results = await self.bm25_retriever.search(
-                        query, k, session_id, persona_id
+                        query, candidate_k, session_id, persona_id
                     )
                 except Exception as be:
                     bm25_error = be
@@ -184,7 +190,7 @@ class HybridRetriever:
 
                 try:
                     vector_results = await self.vector_retriever.search(
-                        query, k, session_id, persona_id, query_embedding=query_embedding
+                        query, candidate_k, session_id, persona_id, query_embedding=query_embedding
                     )
                 except Exception as ve:
                     vector_error = ve
@@ -237,9 +243,16 @@ class HybridRetriever:
             for r in valid_vector
         ]
 
-        fused_results = self.rrf_fusion.fuse(
-            rrf_bm25_results, rrf_vector_results, top_k=k
-        )
+        if self.fusion_mode == "rrf":
+            fused_results = self.rrf_fusion.fuse(
+                rrf_bm25_results, rrf_vector_results, top_k=candidate_k
+            )
+        else:
+            fused_results = self.rrf_fusion.fuse_scores(
+                rrf_bm25_results, rrf_vector_results, top_k=candidate_k,
+                bm25_weight=self.fusion_bm25_weight,
+                agreement_bonus=self.fusion_agreement_bonus,
+            )
 
         if not fused_results:
             return []
@@ -256,7 +269,7 @@ class HybridRetriever:
                 self._apply_mmr, weighted_results, k
             )
 
-        return weighted_results
+        return weighted_results[:k]
 
     def _apply_weighting(
         self, fused_results: list[FusedResult], current_time: float
@@ -311,13 +324,17 @@ class HybridRetriever:
                 )
                 metadata = {}
 
-            # 获取重要性(默认0.5)，限制在 [0, 1]
-            importance = max(0.0, min(1.0, metadata.get("importance", 0.5)))
+            def number(value, default):
+                try:
+                    value = float(value)
+                    return value if math.isfinite(value) else default
+                except (TypeError, ValueError):
+                    return default
 
-            # 时间衰减：取 create_time 与 last_access_time 的较大值
-            # 高频访问的记忆衰减更慢，符合"记忆强化"认知规律
-            create_time = metadata.get("create_time", current_time)
-            last_access_time = metadata.get("last_access_time", 0)
+            importance = max(0.0, min(1.0, number(metadata.get("importance"), 0.5)))
+            # Ignore invalid timestamps instead of failing the entire recall.
+            create_time = number(metadata.get("create_time"), current_time)
+            last_access_time = number(metadata.get("last_access_time"), 0)
             reference_time = max(create_time, last_access_time)
             days_old = max(0.0, (current_time - reference_time) / 86400)
             recency_weight = math.exp(-self.decay_rate * days_old)

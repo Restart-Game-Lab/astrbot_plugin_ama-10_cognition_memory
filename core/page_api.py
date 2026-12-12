@@ -82,9 +82,7 @@ class PluginPageApi:
             ["GET"],
             "AMA-10 Cognition Memory Page backup list",
         )
-        api_count = len([r for r in self.plugin.context.registered_web_apis if r[0].startswith(PAGE_API_PREFIX)])
-        logger.info(f"[PageAPI] 已注册 {api_count} 个页面 API (前缀: {PAGE_API_PREFIX})")
-        logger.debug(f"[PageAPI] 注册的路由: {[r[0] for r in self.plugin.context.registered_web_apis if r[0].startswith(PAGE_API_PREFIX)]}")
+        logger.info(f"[PageAPI] 页面 API 已注册 (前缀: {PAGE_API_PREFIX})")
 
     async def get_stats(self):
         logger.debug("[PageAPI] 收到 GET /stats 请求")
@@ -348,7 +346,18 @@ class PluginPageApi:
                 failed_ids.append(raw_id)
 
         if valid_ids:
-            deleted_count = await memory_engine.batch_delete_memories(valid_ids)
+            valid_ids = list(dict.fromkeys(valid_ids))
+            for memory_id in valid_ids:
+                try:
+                    if await memory_engine.delete_memory(memory_id):
+                        deleted_count += 1
+                    else:
+                        failed_count += 1
+                        failed_ids.append(memory_id)
+                except Exception:
+                    logger.error(f"[PageAPI] 删除记忆 {memory_id} 失败", exc_info=True)
+                    failed_count += 1
+                    failed_ids.append(memory_id)
 
         return self._ok(
             {
@@ -541,6 +550,10 @@ class PluginPageApi:
                 except (TypeError, ValueError):
                     return self._error("memory_id 必须是整数")
 
+                memory = await memory_engine.get_memory(memory_id)
+                metadata = self._normalize_metadata((memory or {}).get("metadata"))
+                if not memory or (session_id is not None and metadata.get("session_id") != session_id) or (persona_id is not None and metadata.get("persona_id") != persona_id):
+                    return self._error("记忆不存在或不属于指定作用域")
                 snapshot = await graph_store.get_subgraph_for_memories(
                     [memory_id],
                     limit_entries=limit_entries,

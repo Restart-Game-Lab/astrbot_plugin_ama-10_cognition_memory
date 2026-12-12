@@ -9,6 +9,7 @@ build/
 .eggs/
 *.egg
 .env
+*.log
 .venv
 venv/
 *.db

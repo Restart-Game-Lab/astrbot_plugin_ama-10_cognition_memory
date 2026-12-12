@@ -1,8 +1,8 @@
 name: AstrBot Deploy via SSH (Git Pull + Reload)
 
 # AstrBot 端口不对外（仅监听 127.0.0.1）时的自动更新方案：
-# 每次 push 到 main 分支后，GitHub Actions 通过 SSH 登录 AstrBot 所在服务器，
-# 在插件目录内用【原生 git】拉取最新代码，再调用本机 OpenAPI 重载插件：
+# 推送到 main 或在 main 手动触发，先运行 Python CI。
+# CI 通过后，GitHub Actions 通过 SSH 检出同一个提交，再调用本机 OpenAPI 重载插件：
 #   POST http://127.0.0.1:<port>/api/v1/plugins/<plugin_id>/reload
 #
 # 相比 AstrBot 内置 update（服务端下载 zip）：原生 git 增量拉取更快更稳，
@@ -12,27 +12,34 @@ name: AstrBot Deploy via SSH (Git Pull + Reload)
 #   1. SSH 可用（OpenSSH Server），且能免密/密钥登录
 #   2. AstrBot 在本机运行，WebUI 端口（默认 6185）监听 127.0.0.1
 #   3. 插件目录位于 PLUGIN_DIR 机密指定的根目录下（如 /docker/Astrbot/astrbot/plugins）
-#      - 已是 git 仓库：脚本 fetch + reset 对齐到远端分支
-#      - 非 git 仓库（旧安装）：首次自动备份旧目录并 clone 成 git 仓库
+#      - 已是 git 仓库：工作目录干净时检出通过 CI 的提交
+#      - 非 git 仓库（旧安装）：先准备新仓库，再备份旧目录并切换
 on:
   push:
     branches: [main]
-  workflow_dispatch: # 支持在 GitHub Actions 页面手动触发
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
-  group: astrbot-deploy
+  group: astrbot-deploy-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
+  test:
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/ci.yml
+
   deploy:
+    needs: test
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
     steps:
-      - name: Checkout
+      - name: Checkout tested revision
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Validate required secrets
         env:
@@ -69,11 +76,15 @@ jobs:
       - name: Determine plugin id from metadata
         id: meta
         run: |
-          plugin_id=$(grep '^name:' metadata.yaml | awk '{print $2}')
+          plugin_id=$(awk '/^name:/ { print $2; exit }' metadata.yaml)
+          if [[ ! "$plugin_id" =~ ^[A-Za-z0-9_-]+$ ]]; then
+            echo "::error::metadata.yaml 中的插件 ID 无效"
+            exit 1
+          fi
           echo "plugin_id=${plugin_id}"
           echo "plugin_id=${plugin_id}" >> "$GITHUB_OUTPUT"
 
-      - name: Git pull and reload plugin on AstrBot via SSH
+      - name: Deploy tested revision and reload AstrBot plugin via SSH
         id: deploy
         uses: appleboy/ssh-action@v1.2.0
         with:
@@ -84,7 +95,7 @@ jobs:
           passphrase: ${{ secrets.SSH_PASSPHRASE }}
           fingerprint: ${{ secrets.SSH_FINGERPRINT }}
           # 把以下环境变量安全传给远程脚本
-          envs: ASTRBOT_PORT,ASTRBOT_API_KEY,PLUGIN_DIR,PLUGIN_ID,PLUGIN_REPO,GIT_MIRROR
+          envs: ASTRBOT_PORT,ASTRBOT_API_KEY,PLUGIN_DIR,PLUGIN_ID,PLUGIN_REPO,GIT_MIRROR,DEPLOY_SHA
           script: |
             set -euo pipefail
 
@@ -98,40 +109,63 @@ jobs:
             echo "plugin id : ${PLUGIN_ID}"
             echo "plugin repo: ${PLUGIN_REPO}"
 
-            # git 加速镜像（可选）: 默认 ghproxy.net（实测可用），
-            # 可通过仓库变量 GIT_MIRROR 覆盖（留空则直连 GitHub）。
+            # 沿用兄弟插件的 Git 镜像默认值，仓库变量 GIT_MIRROR 可覆盖。
             # 用 insteadOf 自动改写, clone 和 fetch 都走镜像。
             GIT_MIRROR="${GIT_MIRROR:-https://ghproxy.net/}"
             if [ -n "${GIT_MIRROR}" ]; then
               echo "git mirror: ${GIT_MIRROR}"
               export GIT_CONFIG_COUNT=1
-              export GIT_CONFIG_KEY_0="url.${GIT_MIRROR}https://github.com/.insteadOf"
+              export GIT_CONFIG_KEY_0="url.${GIT_MIRROR%/}/https://github.com/.insteadOf"
               export GIT_CONFIG_VALUE_0="https://github.com/"
             fi
 
-            plugin_path="${PLUGIN_DIR}/${PLUGIN_ID}"
+            plugin_path="${PLUGIN_DIR%/}/${PLUGIN_ID}"
+            checkout_path="${plugin_path}"
 
-            # ---------- 1. 原生 git 拉取最新代码 ----------
-            echo ""
-            echo ">>> 1/2 git 拉取最新代码: ${plugin_path}"
-            mkdir -p "${PLUGIN_DIR}"
-            if [ ! -d "${plugin_path}/.git" ]; then
-              # 不是 git 仓库（旧 zip 安装）: 备份旧目录后 clone 成 git 仓库
-              echo "目录不是 git 仓库，转换为 git 安装（保留备份）..."
-              if [ -d "${plugin_path}" ]; then
-                mv "${plugin_path}" "${plugin_path}.bak-$(date +%Y%m%d%H%M%S)"
-                echo "已备份旧目录 -> ${plugin_path}.bak-*"
+            echo ">>> 1/2 检出通过 CI 的提交: ${DEPLOY_SHA}"
+            if [ -e "${plugin_path}/.git" ]; then
+              changes=$(git -C "${plugin_path}" status --porcelain --untracked-files=normal)
+              if [ -n "${changes}" ]; then
+                echo "::error::插件目录存在本地改动，已中止部署"
+                exit 1
               fi
-              git clone "${PLUGIN_REPO}" "${plugin_path}"
+              git -C "${plugin_path}" fetch --no-tags origin refs/heads/main
+              main_ref=FETCH_HEAD
             else
-              cd "${plugin_path}"
-              echo "> git fetch 远端..."
-              git fetch origin
-              # 拉取仓库默认分支的最新提交, 报错分支不存在时打印现有分支
-              default_branch=$(git remote show origin | awk '/HEAD branch/ {print $NF}')
-              echo "> default branch: ${default_branch}"
-              git reset --hard origin/${default_branch}
-              git clean -fd
+              # 先把新代码下载到暂存目录，不因拉取失败或提交过期移走旧安装。
+              backup_root="${PLUGIN_DIR%/}/.deploy-backups"
+              mkdir -p "${backup_root}"
+              stage_dir=$(mktemp -d "${backup_root}/${PLUGIN_ID}.stage-XXXXXX")
+              trap 'rm -rf -- "${stage_dir}"' EXIT
+              checkout_path="${stage_dir}/${PLUGIN_ID}"
+              git clone --no-checkout --depth 1 --branch main "${PLUGIN_REPO}" "${checkout_path}"
+              main_ref=refs/remotes/origin/main
+            fi
+
+            remote_sha=$(git -C "${checkout_path}" rev-parse "${main_ref}")
+            if [ "${remote_sha}" != "${DEPLOY_SHA}" ]; then
+              echo "目标提交已不是所拉取的 main 最新提交，跳过部署"
+              exit 0
+            fi
+            if [ "${checkout_path}" = "${plugin_path}" ] &&
+               ! git -C "${plugin_path}" merge-base --is-ancestor HEAD "${DEPLOY_SHA}"; then
+              echo "::error::目标提交不是当前部署的后继提交，需人工确认，已中止部署"
+              exit 1
+            fi
+            git -C "${checkout_path}" checkout --no-overwrite-ignore --detach "${DEPLOY_SHA}"
+
+            if [ "${checkout_path}" != "${plugin_path}" ]; then
+              if [ -e "${plugin_path}" ] || [ -L "${plugin_path}" ]; then
+                backup_dir=$(mktemp -d "${backup_root}/${PLUGIN_ID}.bak-XXXXXX")
+                mv -- "${plugin_path}" "${backup_dir}/"
+                echo "已备份旧安装: ${backup_dir}/${PLUGIN_ID}"
+              fi
+              if ! mv -T -- "${checkout_path}" "${plugin_path}"; then
+                if [ -n "${backup_dir:-}" ]; then
+                  mv -T -- "${backup_dir}/${PLUGIN_ID}" "${plugin_path}"
+                fi
+                exit 1
+              fi
             fi
             echo "> 当前版本: $(git -C "${plugin_path}" log --oneline -1)"
 
@@ -145,9 +179,9 @@ jobs:
             code="${out##*$'\n'}"
             body="${out%$'\n'*}"
             echo "${body}"
-            if [ "${code}" -ge 200 ] && [ "${code}" -lt 300 ] && ! echo "${body}" | grep -q '"status"[[:space:]]*:[[:space:]]*"error"'; then
+            if [ "${code}" -ge 200 ] && [ "${code}" -lt 300 ] && ! grep -q '"status"[[:space:]]*:[[:space:]]*"error"' <<< "${body}"; then
               echo ""
-              echo "==== 部署成功 ===="
+              echo "==== AstrBot OpenAPI 重载成功 ===="
             else
               echo "::error::重载失败 (HTTP ${code})"
               exit 1
@@ -159,3 +193,4 @@ jobs:
           PLUGIN_ID: ${{ steps.meta.outputs.plugin_id }}
           PLUGIN_REPO: ${{ github.server_url }}/${{ github.repository }}
           GIT_MIRROR: ${{ vars.GIT_MIRROR }}
+          DEPLOY_SHA: ${{ github.sha }}

@@ -88,18 +88,8 @@ class VectorRetriever:
                 else:  # session_id, persona_id
                     metadata[field] = None
 
-        # 插入到Faiss向量库，同样截断过长内容防止 embedding token 超限
-        _MAX_CONTENT_CHARS = 4000
-        insert_content = content
-        if len(insert_content) > _MAX_CONTENT_CHARS:
-            from astrbot.api import logger as _logger
-
-            _logger.warning(
-                f"[VectorRetriever] 记忆内容过长 ({len(insert_content)} 字符)，"
-                f"截断至 {_MAX_CONTENT_CHARS} 字符"
-            )
-            insert_content = insert_content[:_MAX_CONTENT_CHARS]
-        doc_id = await self.vec_db.insert(content=insert_content, metadata=metadata)
+        # PgVecDB limits only the embedding input, retaining the full document.
+        doc_id = await self.vec_db.insert(content=content, metadata=metadata)
 
         return doc_id
 

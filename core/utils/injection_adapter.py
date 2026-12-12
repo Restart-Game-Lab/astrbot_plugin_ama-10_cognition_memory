@@ -13,6 +13,10 @@ class InjectionAdapter:
     # 已废弃的注入方式 → 自动回退到的推荐方式
     _DEPRECATED_MODES: dict[str, str] = {
         "system_prompt": "extra_user_content",
+        "user_message_before": "extra_user_content",
+        "user_message_after": "extra_user_content",
+        "fake_tool_call": "extra_user_content",
+        "fake_tool_call_deepseek_v4": "extra_user_content",
     }
 
     # 降级规则表：按 provider_type / model_name 匹配，执行注入方式降级

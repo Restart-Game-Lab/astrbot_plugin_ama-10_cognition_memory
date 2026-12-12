@@ -50,6 +50,7 @@ class RecallEngineConfig(BaseModel):
         default=1.0, ge=0.0, le=10.0, description="重要性权重"
     )
     fallback_to_vector: bool = Field(default=True, description="是否启用向量检索回退")
+    retrieval_timeout_seconds: float = Field(default=10.0, ge=0.5, le=120.0, description="单路检索超时时间")
     injection_method: str = Field(
         default="extra_user_content",
         description=(
@@ -74,6 +75,9 @@ class FusionStrategyConfig(BaseModel):
     """结果融合策略配置"""
 
     rrf_k: int = Field(default=60, ge=1, le=1000, description="RRF参数k")
+    mode: str = Field(default="score", description="score 或 rrf")
+    bm25_weight: float = Field(default=0.5, ge=0.0, le=1.0)
+    agreement_bonus: float = Field(default=0.25, ge=0.0, le=1.0)
 
 
 class ReflectionEngineConfig(BaseModel):

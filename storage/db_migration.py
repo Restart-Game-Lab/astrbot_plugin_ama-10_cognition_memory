@@ -90,7 +90,7 @@ _TABLES: list[dict[str, Any]] = [
         "sql": """
             CREATE TABLE IF NOT EXISTS documents_vec (
                 doc_id BIGINT PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE,
-                embedding vector(1024)
+                embedding vector
             )
         """,
     },
@@ -116,7 +116,7 @@ _TABLES: list[dict[str, Any]] = [
         "sql": """
             CREATE TABLE IF NOT EXISTS graph_documents_vec (
                 doc_id BIGINT PRIMARY KEY REFERENCES graph_documents(id) ON DELETE CASCADE,
-                embedding vector(1024)
+                embedding vector
             )
         """,
     },
@@ -309,6 +309,10 @@ def _create_ddl(schema: str = "livingmemory") -> list[str]:
         for idx in spec.get("indexes", []):
             ddl.append(idx.replace(" ON ", f" ON {schema}.", 1))
 
+    # Backfill pre-trigger rows without rewriting already indexed documents.
+    for tname in _TSV_TABLES:
+        ddl.append(f"UPDATE {schema}.{tname} SET tsv = NULL WHERE tsv IS NULL")
+
     # 7. 修正 graph 表时间列类型（float8 → timestamptz）
     for (tname, col), _expected in _TIME_COL_EXPECT.items():
         ddl.append(
@@ -341,17 +345,14 @@ async def _detect_schema(pool) -> str:
       2. public.documents 存在 → public
       3. 默认 livingmemory
     """
-    try:
-        row = await pool.fetchrow(
-            "SELECT to_regclass('livingmemory.documents') AS lmm, "
-            "to_regclass('public.documents') AS pub"
-        )
-        if row and row["lmm"] is not None:
-            return "livingmemory"
-        if row and row["pub"] is not None:
-            return "public"
-    except Exception:
-        pass
+    row = await pool.fetchrow(
+        "SELECT to_regclass('livingmemory.documents') AS lmm, "
+        "to_regclass('public.documents') AS pub"
+    )
+    if row and row["lmm"] is not None:
+        return "livingmemory"
+    if row and row["pub"] is not None:
+        return "public"
     return "livingmemory"
 
 
@@ -388,49 +389,32 @@ class DBMigration:
         schema = await _detect_schema(pool)
         logger.info(f"[迁移] 目标 schema: {schema}")
 
-        # 同步连接池 search_path：若旧数据在 public 而 pool 仍指向 livingmemory，
-        # 新建的表会落入 livingmemory，导致新旧数据分裂（旧数据不可见）
-        try:
-            from .pg_connection import set_search_path
+        # Apply on every pool checkout: asyncpg resets session settings on release.
+        from .pg_connection import set_search_path
 
-            set_search_path(schema)
-            # 逐个同步池中已存在的连接（asyncpg 私有 _holders，失败则忽略）
-            for _holder in getattr(pool, "_holders", []):
-                _conn = getattr(_holder, "con", None)
-                if _conn is not None:
-                    try:
-                        await _conn.execute(f"SET search_path TO {schema},public")
-                    except Exception:
-                        pass
-        except Exception as e:
-            logger.warning(f"[迁移] 更新 search_path 失败（忽略）: {e}")
-
+        set_search_path(schema)
         executed = 0
-        skipped = 0
-
         for ddl in _create_ddl(schema):
             try:
                 await pool.execute(ddl)
-                executed += 1
-            except Exception as e:
-                # 幂等失败不致命，记录后继续（例如 vector 扩展缺失）
-                logger.warning(f"[迁移] DDL 执行失败（跳过）: {str(e)[:120]}")
-                skipped += 1
+            except Exception as exc:
+                raise RuntimeError(f"PG schema 自举失败: {str(exc)[:200]}") from exc
+            executed += 1
 
-        logger.info(f"[迁移] PG schema 自举完成: 执行 {executed} 条 DDL，跳过 {skipped} 条")
+        logger.info(f"[迁移] PG schema 自举完成: 执行 {executed} 条 DDL")
         return {
             "success": True,
             "message": f"PG schema 自举完成 (schema={schema}, DDL {executed} 条)",
             "duration": 0,
             "schema": schema,
             "executed": executed,
-            "skipped": skipped,
+            "skipped": 0,
         }
 
     async def ensure_vector_dimension(self, pool, table: str) -> int | None:
         """检查向量表当前声明的维度，返回维度或 None。
 
-        用于 PgVecDB 在维度不匹配时决定是否清空旧维度向量。
+        用于向调用方报告列维度，不会修改现有数据。
         """
         try:
             row = await pool.fetchrow(
@@ -445,9 +429,8 @@ class DBMigration:
                 table,
             )
             if row and row["atttypmod"] is not None and int(row["atttypmod"]) != -1:
-                # vector 维度 = typmod - 4 (VECTOR_TYPEMOD_HEADER)
-                # atttypmod == -1 表示无维度约束的 vector，维度由数据决定，返回 None
-                return int(row["atttypmod"]) - 4
+                # pgvector stores the dimension itself in atttypmod.
+                return int(row["atttypmod"])
         except Exception:
             pass
         return None

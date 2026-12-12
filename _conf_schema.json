@@ -105,9 +105,15 @@
         "type": "bool",
         "default": true
       },
+      "retrieval_timeout_seconds": {
+        "description": "单路检索超时（秒）",
+        "hint": "单个检索路线的超时时间，范围 0.5-120 秒。",
+        "type": "float",
+        "default": 10.0
+      },
       "injection_method": {
         "description": "记忆注入位置",
-        "hint": "记忆注入到 LLM 请求的位置。extra_user_content(推荐)：追加到用户消息末尾，不影响前缀缓存，且标记为临时消息不保存到对话历史。user_message_before：作为用户消息前缀。user_message_after：作为用户消息后缀。fake_tool_call：伪造工具调用消息对注入到对话历史，使 LLM 自然地理解这是检索结果。fake_tool_call_deepseek_v4：DeepSeek V4 thinking 模式专用伪工具转录。Gemini 下若选择 fake_tool_call 会自动降级为 user_message_before。system_prompt：⚠️已废弃，选择后自动回退至 extra_user_content。",
+        "hint": "记忆以临时内容追加到用户消息末尾，不写入对话历史。旧版注入方式会自动回退到 extra_user_content。",
         "type": "string",
         "default": "extra_user_content",
         "options": [
@@ -148,7 +154,7 @@
   },
   "fusion_strategy": {
     "description": "检索融合策略",
-    "hint": "BM25 和向量检索结果的融合参数（内部使用 RRF 算法）",
+    "hint": "关键词与向量的分数级融合；也可切回 RRF。",
     "type": "object",
     "items": {
       "rrf_k": {
@@ -156,6 +162,22 @@
         "hint": "值越小越强调排名靠前的结果，值越大融合越平滑。推荐 30-120，默认 60。",
         "type": "int",
         "default": 60
+      },
+      "mode": {
+        "description": "融合模式",
+        "type": "string",
+        "default": "score",
+        "options": ["score", "rrf"]
+      },
+      "bm25_weight": {
+        "description": "关键词权重",
+        "type": "float",
+        "default": 0.5
+      },
+      "agreement_bonus": {
+        "description": "关键词与向量共识奖励",
+        "type": "float",
+        "default": 0.25
       }
     }
   },
@@ -289,13 +311,13 @@
     "items": {
       "auto_migrate": {
         "description": "自动迁移",
-        "hint": "插件启动时自动检测并升级旧版本数据库。建议保持开启。",
+        "hint": "PostgreSQL schema 在启动时自动检查并补齐。",
         "type": "bool",
         "default": true
       },
       "create_backup": {
         "description": "迁移前自动备份",
-        "hint": "执行数据库迁移前自动创建备份文件，防止迁移失败导致数据丢失。建议保持开启。",
+        "hint": "版本变更时用 pg_dump 备份 PostgreSQL schema；需要安装兼容的 pg_dump 和 pg_restore，备份失败将阻止升级。",
         "type": "bool",
         "default": true
       }
@@ -363,7 +385,7 @@
     "items": {
       "enabled": {
         "description": "启用每日自动备份",
-        "hint": "每日衰减任务执行后自动备份数据库。建议开启。",
+        "hint": "每日使用 pg_dump 备份 PostgreSQL schema，需要安装兼容的 pg_dump 和 pg_restore。",
         "type": "bool",
         "default": true
       },

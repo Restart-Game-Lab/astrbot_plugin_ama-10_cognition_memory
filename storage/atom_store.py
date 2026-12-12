@@ -137,13 +137,16 @@ class AtomStore:
         tokens = [token for token in query.strip().split() if token]
         if not tokens:
             return []
-        pg_tokens = " | ".join(tokens)
+        pg_tokens = " OR ".join(tokens)
 
         pg_filters: list[str] = []
         pg_params: list[Any] = [pg_tokens]
         pg_idx = 2
         if not include_expired:
             pg_filters.append("status = 'active'")
+            pg_filters.append(f"(expires_at IS NULL OR expires_at <= 0 OR expires_at > ${pg_idx})")
+            pg_params.append(time.time())
+            pg_idx += 1
         if session_id is not None:
             pg_filters.append(f"session_id = ${pg_idx}")
             pg_params.append(session_id)
@@ -152,10 +155,10 @@ class AtomStore:
             pg_filters.append(f"persona_id = ${pg_idx}")
             pg_params.append(persona_id)
             pg_idx += 1
-        pg_where = f"WHERE tsv @@ to_tsquery('simple', $1)" + \
+        pg_where = f"WHERE tsv @@ websearch_to_tsquery('simple', $1)" + \
             (f" AND {' AND '.join(pg_filters)}" if pg_filters else "")
         pg_sql = f"""
-            SELECT *, ts_rank(tsv, to_tsquery('simple', $1)) AS bm25_score
+            SELECT *, ts_rank(tsv, websearch_to_tsquery('simple', $1)) AS bm25_score
             FROM memory_atoms
             {pg_where}
             ORDER BY bm25_score DESC
@@ -179,7 +182,7 @@ class AtomStore:
         now = time.time()
         for row in rows:
             atom = self._row_to_atom(row)
-            normalized = 1.0 if score_range == 0 else (max_score - float(row["bm25_score"])) / score_range
+            normalized = 1.0 if score_range == 0 else (float(row["bm25_score"]) - min_score) / score_range
             atom.metadata["bm25_score"] = normalized
             atom.metadata["temporal_score"] = atom.compute_temporal_score(now)
             atoms.append(atom)
@@ -257,23 +260,15 @@ class AtomStore:
             return cursor.rowcount
 
     async def cleanup_forgotten(self, older_than_days: float = 7.0) -> int:
-        """Remove FORGOTTEN atoms older than the threshold. Returns count."""
+        """Mark expired atoms as forgotten without physically deleting them."""
         cutoff = time.time() - older_than_days * 86400.0
         async with self._connect() as db:
             cursor = await db.execute(
-                "SELECT id FROM memory_atoms WHERE status = 'forgotten' AND expires_at < ?",
+                "UPDATE memory_atoms SET status = 'forgotten' WHERE status = 'expired' AND expires_at < ?",
                 (cutoff,),
             )
-            rows = await cursor.fetchall()
-            atom_ids = [int(row[0]) for row in rows]
-            if atom_ids:
-                placeholders = ",".join("?" * len(atom_ids))
-                await db.execute(
-                    f"DELETE FROM memory_atoms WHERE id IN ({placeholders})",
-                    atom_ids,
-                )
-                await db.commit()
-            return len(atom_ids)
+            await db.commit()
+            return cursor.rowcount
 
     async def delete_by_parent(self, parent_memory_id: int) -> int:
         """Delete all atoms belonging to a parent memory. Returns count."""
@@ -310,7 +305,7 @@ class AtomStore:
         return MemoryAtom(
             atom_id=int(row["id"]),
             parent_memory_id=int(row["parent_memory_id"]),
-            atom_type=AtomType(row["atom_type"]),
+            atom_type=AtomType(row["atom_type"]) if row["atom_type"] in AtomType._value2member_map_ else AtomType.UNKNOWN,
             content=row["content"],
             entities=json.loads(row["entities"]) if row["entities"] else [],
             importance=float(row["importance"]),

@@ -1,156 +1,131 @@
-"""Version-triggered data backup manager.
-
-Automatically backs up all plugin data files when the plugin version changes,
-storing each backup under a version-tagged directory for easy recovery.
-"""
+"""PostgreSQL backups using pg_dump's consistent custom-format snapshots."""
 
 from __future__ import annotations
 
 import asyncio
-import json
+import os
 import shutil
+import subprocess
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
 from astrbot.api import logger
 
-# Match metadata.yaml — single source of truth for the plugin version.
-# Keep in sync with the @register decorator in main.py.
-PLUGIN_VERSION = "3.0.1"
-
-_VERSION_FILE = ".plugin_version"
-_BACKUP_INFO_FILE = "backup_info.json"
-
-# Files/patterns to include in a full backup (relative to data_dir).
-_BACKUP_PATTERNS: list[str] = [
-    "livingmemory.db",
-    "livingmemory.index",
-    "livingmemory_graph_documents.db",
-    "livingmemory_graph.index",
-    "conversations.db",
-    "decay_state.json",
-    "*.db-wal",
-    "*.db-shm",
-]
+PLUGIN_VERSION = "3.1.0"
 
 
 class BackupManager:
-    """Detect version changes and create full data backups."""
-
-    def __init__(self, data_dir: str) -> None:
+    def __init__(self, data_dir: str, dsn: str = "", schema: str = "livingmemory") -> None:
         self.data_dir = Path(data_dir)
-        self.version_file = self.data_dir / _VERSION_FILE
-
-    # ------------------------------------------------------------------
-    # Public API
-    # ------------------------------------------------------------------
+        self.version_file = self.data_dir / ".plugin_version"
+        self.dsn = dsn
+        if schema not in {"livingmemory", "public"}:
+            raise ValueError("Unsupported PostgreSQL schema")
+        self.schema = schema
 
     def get_stored_version(self) -> str | None:
-        """Return the last-known plugin version, or None on first run."""
-        if not self.version_file.exists():
-            return None
         try:
-            return self.version_file.read_text(encoding="utf-8").strip()
+            return self.version_file.read_text(encoding="utf-8").strip() or None
         except OSError:
             return None
 
     def write_current_version(self) -> None:
-        """Persist the current plugin version."""
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.version_file.write_text(PLUGIN_VERSION, encoding="utf-8")
 
     def needs_backup(self) -> bool:
-        """Return True when the plugin version has changed (or is fresh)."""
-        stored = self.get_stored_version()
-        if stored is None:
-            return True  # first install — backup for safety
-        return stored != PLUGIN_VERSION
+        return self.get_stored_version() != PLUGIN_VERSION
 
-    def backup_if_needed(self) -> str | None:
-        """Create a full backup when the version changed. Returns backup dir path or None."""
+    def create_backup_sync(self) -> str:
+        """Dump one schema and validate its archive before publishing it.
+
+        Passwords are passed via the child environment, not process arguments.
+        pg_dump/pg_restore must be installed and compatible with the PG server.
+        """
+        if not self.dsn:
+            raise RuntimeError("PostgreSQL DSN is required for backup")
+        dump = shutil.which("pg_dump")
+        restore = shutil.which("pg_restore")
+        if not dump or not restore:
+            raise RuntimeError("PostgreSQL backup requires pg_dump and pg_restore on PATH")
+        backup_dir = self.data_dir / "backups"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        fd, temp_name = tempfile.mkstemp(prefix=".pg-backup-", suffix=".tmp", dir=backup_dir)
+        os.close(fd)
+        temp_path = Path(temp_name)
+        destination = backup_dir / f"postgres-{datetime.now(timezone.utc):%Y%m%dT%H%M%S-%fZ}.dump"
+        env = os.environ.copy()
+        parsed = urlsplit(self.dsn)
+        if parsed.scheme not in {"postgres", "postgresql"} or not parsed.hostname:
+            temp_path.unlink(missing_ok=True)
+            raise ValueError("PostgreSQL backup requires a postgresql:// URI")
+        netloc = parsed.netloc
+        if "@" in netloc:
+            userinfo, host = netloc.rsplit("@", 1)
+            username, separator, password = userinfo.partition(":")
+            if separator:
+                env["PGPASSWORD"] = unquote(password)
+            netloc = f"{username}@{host}"
+        params = []
+        for key, value in parse_qsl(parsed.query, keep_blank_values=True):
+            if key.lower() == "password":
+                env["PGPASSWORD"] = value
+            elif key.lower() == "sslpassword":
+                env["PGSSLPASSWORD"] = value
+            else:
+                params.append((key, value))
+        safe_dsn = urlunsplit((parsed.scheme, netloc, parsed.path, urlencode(params), ""))
+        try:
+            dump_result = subprocess.run(
+                [dump, "--format=custom", "--no-owner", "--no-acl", "--no-password",
+                 "--dbname", safe_dsn, "--schema", self.schema, "--file", str(temp_path)],
+                env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=1800,
+            )
+            if dump_result.returncode:
+                raise RuntimeError(f"pg_dump failed (exit {dump_result.returncode})")
+            validation = subprocess.run(
+                [restore, "--list", str(temp_path)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=120,
+            )
+            if validation.returncode or temp_path.stat().st_size == 0:
+                raise RuntimeError("pg_restore could not validate the backup archive")
+            temp_path.replace(destination)
+            return str(destination)
+        finally:
+            temp_path.unlink(missing_ok=True)
+
+    async def create_backup(self) -> str:
+        return await asyncio.to_thread(self.create_backup_sync)
+
+    async def backup_if_needed_async(self, existing_data: bool = True) -> str | None:
         if not self.needs_backup():
             return None
+        return await self.create_backup() if existing_data else None
 
-        stored = self.get_stored_version()
-        old_label = stored or "unknown"
-        backup_dir = self.data_dir / "backups" / f"v{old_label}"
-        backup_dir.mkdir(parents=True, exist_ok=True)
-
-        logger.info(
-            f"[BackupManager] 检测到版本变更 ({old_label} → {PLUGIN_VERSION})，"
-            f"正在备份数据到 {backup_dir} ..."
-        )
-
-        copied_count = 0
-        for pattern in _BACKUP_PATTERNS:
-            for file_path in self.data_dir.glob(pattern):
-                if not file_path.is_file():
-                    continue
-                dest = backup_dir / file_path.name
-                try:
-                    shutil.copy2(file_path, dest)
-                    copied_count += 1
-                except OSError as exc:
-                    logger.error(
-                        f"[BackupManager] 备份文件失败 {file_path.name}: {exc}"
-                    )
-
-        # Write backup metadata
-        info = {
-            "plugin_version": PLUGIN_VERSION,
-            "previous_version": old_label,
-            "backup_timestamp": datetime.now(timezone.utc).isoformat(),
-            "backup_unix_time": time.time(),
-            "files_copied": copied_count,
-            "data_dir": str(self.data_dir),
-        }
-        info_path = backup_dir / _BACKUP_INFO_FILE
-        info_path.write_text(
-            json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-
-        # Update stored version AFTER successful backup
-        self.write_current_version()
-
-        logger.info(
-            f"[BackupManager] 备份完成: {copied_count} 个文件 → {backup_dir}"
-        )
-        return str(backup_dir)
-
-    async def backup_if_needed_async(self) -> str | None:
-        """异步版本：通过 asyncio.to_thread 将同步文件 I/O 卸载到线程池。"""
-        return await asyncio.to_thread(self.backup_if_needed)
-
-    # ------------------------------------------------------------------
-    # Utilities
-    # ------------------------------------------------------------------
+    async def cleanup_old_backups(self, keep_days: int) -> None:
+        cutoff = time.time() - max(1, keep_days) * 86400
+        backup_dir = self.data_dir / "backups"
+        for path in backup_dir.glob("postgres-*.dump"):
+            try:
+                if path.stat().st_mtime < cutoff:
+                    path.unlink()
+            except OSError as exc:
+                logger.warning(f"清理旧 PostgreSQL 备份失败: {exc}")
 
     @staticmethod
     def list_backups(data_dir: str) -> list[dict]:
-        """Enumerate existing backups with their metadata."""
-        backups_path = Path(data_dir) / "backups"
-        if not backups_path.exists():
-            return []
-
-        result: list[dict] = []
-        for backup_dir in sorted(backups_path.iterdir(), reverse=True):
-            if not backup_dir.is_dir():
+        result = []
+        for path in sorted((Path(data_dir) / "backups").glob("postgres-*.dump"), reverse=True):
+            try:
+                stat = path.stat()
+                result.append({"name": path.name, "directory": str(path.parent),
+                               "files": [path.name], "file_count": 1,
+                               "size": stat.st_size, "backup_unix_time": stat.st_mtime})
+            except OSError:
                 continue
-            info_path = backup_dir / _BACKUP_INFO_FILE
-            info: dict = {}
-            if info_path.exists():
-                try:
-                    info = json.loads(info_path.read_text(encoding="utf-8"))
-                except (json.JSONDecodeError, OSError):
-                    pass
-            info.setdefault("directory", str(backup_dir))
-            info.setdefault("name", backup_dir.name)
-            files = [p.name for p in backup_dir.iterdir() if p.is_file()]
-            info.setdefault("files", files)
-            info.setdefault("file_count", len(files))
-            result.append(info)
-
         return result
 
 

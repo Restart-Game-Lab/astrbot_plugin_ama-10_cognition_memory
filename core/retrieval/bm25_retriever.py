@@ -104,7 +104,7 @@ class BM25Retriever:
     ) -> list[BM25Result]:
         """PG tsvector BM25 搜索"""
         pool = get_pool()
-        ts_query = " | ".join(tokens)
+        ts_query = " OR ".join(tokens)
 
         filters: list[str] = []
         params: list[Any] = [ts_query]
@@ -122,16 +122,31 @@ class BM25Retriever:
 
         sql = f"""
             SELECT id AS doc_id, text, metadata,
-                   ts_rank(tsv, to_tsquery('simple', $1)) AS score
+                   ts_rank(tsv, websearch_to_tsquery('simple', $1)) AS score
             FROM documents
-            WHERE tsv @@ to_tsquery('simple', $1) {where_extra}
+            WHERE tsv @@ websearch_to_tsquery('simple', $1) {where_extra}
             ORDER BY score DESC
             LIMIT ${idx}
         """
         params.append(limit)
 
         async with pool.acquire() as conn:
-            rows = await conn.fetch(sql, *params)
+            rows = list(await conn.fetch(sql, *params))
+            # PostgreSQL's simple parser does not segment Chinese like jieba.
+            # Use a bounded substring fallback when indexed FTS has too few hits.
+            cjk = [t for t in tokens if any("\u3400" <= c <= "\u9fff" for c in t)]
+            if cjk and len(rows) < limit:
+                patterns = ["%" + t.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%" for t in cjk]
+                fallback_sql = f"""
+                    SELECT id AS doc_id, text, metadata, 0.005::real AS score
+                    FROM documents
+                    WHERE text ILIKE ANY($1::text[]) {where_extra}
+                    ORDER BY id DESC LIMIT ${idx}
+                """
+                fallback = await conn.fetch(fallback_sql, patterns, *params[1:])
+                seen = {row["doc_id"] for row in rows}
+                rows.extend(row for row in fallback if row["doc_id"] not in seen)
+                rows = rows[:limit]
 
         if not rows:
             return []

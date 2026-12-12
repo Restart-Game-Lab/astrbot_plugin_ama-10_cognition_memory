@@ -8,6 +8,7 @@ import random
 import re
 from datetime import datetime
 from pathlib import Path
+from string import hexdigits
 from typing import Any
 
 from astrbot.api import logger
@@ -258,28 +259,49 @@ class MemoryProcessor:
             fixed = fixed[:-3]
         fixed = fixed.strip()
 
-        # 修复未闭合的字符串（截断的 JSON）
-        open_quotes = fixed.count('"') - fixed.count('\\"')
-        if open_quotes % 2 != 0:
-            fixed += '"'
-
-        # 修复未闭合的数组
-        open_brackets = fixed.count("[") - fixed.count("]")
-        if open_brackets > 0:
-            fixed += "]" * open_brackets
-
-        # 修复未闭合的对象
-        open_braces = fixed.count("{") - fixed.count("}")
-        if open_braces > 0:
-            fixed += "}" * open_braces
-
-        # 移除尾部逗号（JSON 不允许）
-        fixed = re.sub(r",(\s*[}\]])", r"\1", fixed)
-
-        # 修复常见的转义问题
-        fixed = fixed.replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
-
-        return fixed
+        # Repair only within string boundaries; preserve formatting and literal
+        # backslashes, following upstream LivingMemory's JSON parser (#526).
+        result: list[str] = []
+        closing: list[str] = []
+        in_string = escaped = False
+        for index, char in enumerate(fixed):
+            if in_string:
+                if ord(char) < 0x20:
+                    if escaped:
+                        result.append("\\")
+                    result.append(json.dumps(char)[1:-1])
+                    escaped = False
+                    continue
+                if escaped:
+                    if char == "u":
+                        digits = fixed[index + 1:index + 5]
+                        valid = len(digits) == 4 and all(c in hexdigits for c in digits)
+                    else:
+                        valid = char in '"\\/bfnrt'
+                    if not valid:
+                        result.append("\\")
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == '"':
+                    in_string = False
+                result.append(char)
+                continue
+            if char == '"':
+                in_string = True
+            elif char in "[{":
+                closing.append("]" if char == "[" else "}")
+            elif char in "]}" and closing and closing[-1] == char:
+                closing.pop()
+            elif char == "," and fixed[index + 1:].lstrip().startswith(("]", "}")):
+                continue
+            result.append(char)
+        if in_string:
+            if escaped:
+                result.append("\\")
+            result.append('"')
+        result.extend(reversed(closing))
+        return "".join(result)
 
     async def process_conversation(
         self,
@@ -353,9 +375,7 @@ class MemoryProcessor:
             # 4.5 质量校验
             quality = self._validate_summary_quality(structured_data)
             if quality == "low":
-                logger.warning(
-                    "[MemoryProcessor] 总结质量不达标（low），将标记但仍写入"
-                )
+                raise ValueError("总结质量不达标，保留对话并等待重试")
             structured_data["_quality"] = quality
 
             # 5. 构建存储格式
@@ -559,13 +579,8 @@ class MemoryProcessor:
             # 尝试正则提取
             return self._extract_by_regex(response_text, is_group_chat)
         except Exception as e:
-            logger.error(
-                f"[MemoryProcessor]  解析 LLM 响应时发生异常: {e}", exc_info=True
-            )
-            logger.debug(
-                f"[MemoryProcessor] 异常发生时的响应内容: {response_text[:200]}"
-            )
-            return self._get_default_structured_data(is_group_chat)
+            logger.error(f"[MemoryProcessor] 解析 LLM 响应失败: {e}", exc_info=True)
+            raise ValueError("无法解析记忆总结") from e
 
     def _extract_by_regex(self, text: str, is_group_chat: bool) -> dict[str, Any]:
         """
@@ -578,88 +593,16 @@ class MemoryProcessor:
         Returns:
             提取的结构化数据
         """
-        logger.debug("[MemoryProcessor] 开始使用正则表达式提取结构化数据")
-        data = self._get_default_structured_data(is_group_chat)
-
-        try:
-            # 先尝试找到完整的 JSON 块
-            json_matches = re.findall(
-                r"\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}", text, re.DOTALL
-            )
-            logger.debug(
-                f"[MemoryProcessor] 正则匹配到 {len(json_matches)} 个可能的 JSON 块"
-            )
-
-            for i, match in enumerate(json_matches):
-                logger.debug(
-                    f"[MemoryProcessor] JSON 块 #{i + 1} (前200字符): {match[:200]}..."
-                )
-                try:
-                    # 尝试解析每个匹配的块
-                    parsed = json.loads(match)
-                    if "summary" in parsed:
-                        logger.info(
-                            f"[MemoryProcessor]  成功从第 {i + 1} 个 JSON 块中解析数据"
-                        )
-                        data = parsed
-                        break
-                except json.JSONDecodeError:
-                    continue
-
-            # 如果没有找到完整的 JSON，尝试单独提取字段
-            if data == self._get_default_structured_data(is_group_chat):
-                logger.debug("[MemoryProcessor] 未找到完整 JSON，尝试提取单独字段")
-
-                # 提取summary
-                summary_match = re.search(r'"summary"\s*:\s*"([^"]+)"', text)
-                if summary_match:
-                    data["summary"] = summary_match.group(1)
-                    logger.debug(
-                        f"[MemoryProcessor] 正则提取 summary: {data['summary'][:50]}..."
-                    )
-
-                # 提取importance
-                importance_match = re.search(r'"importance"\s*:\s*([0-9.]+)', text)
-                if importance_match:
-                    data["importance"] = float(importance_match.group(1))
-                    logger.debug(
-                        f"[MemoryProcessor] 正则提取 importance: {data['importance']}"
-                    )
-
-                # 提取sentiment
-                sentiment_match = re.search(r'"sentiment"\s*:\s*"(\w+)"', text)
-                if sentiment_match:
-                    data["sentiment"] = sentiment_match.group(1)
-                    logger.debug(
-                        f"[MemoryProcessor] 正则提取 sentiment: {data['sentiment']}"
-                    )
-
-                # 提取 topics 数组
-                topics_match = re.search(r'"topics"\s*:\s*\[(.*?)\]', text, re.DOTALL)
-                if topics_match:
-                    topics_str = topics_match.group(1)
-                    topics = re.findall(r'"([^"]+)"', topics_str)
-                    data["topics"] = topics[:5]
-                    logger.debug(f"[MemoryProcessor] 正则提取 topics: {data['topics']}")
-
-                # 提取 key_facts 数组
-                facts_match = re.search(r'"key_facts"\s*:\s*\[(.*?)\]', text, re.DOTALL)
-                if facts_match:
-                    facts_str = facts_match.group(1)
-                    facts = re.findall(r'"([^"]+)"', facts_str)
-                    data["key_facts"] = facts[:5]
-                    logger.debug(
-                        f"[MemoryProcessor] 正则提取 key_facts: {data['key_facts']}"
-                    )
-
-            logger.info(
-                f"[MemoryProcessor] 正则提取完成，提取到的字段: {list(data.keys())}"
-            )
-
-        except Exception as e:
-            logger.error(f"[MemoryProcessor]  正则提取失败: {e}", exc_info=True)
-
-        return data
+        # Only accept complete objects; extracting individual fields can turn
+        # malformed quoted strings into plausible but false memories (#446).
+        for match in re.findall(r"\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}", text, re.DOTALL):
+            try:
+                parsed = json.loads(match)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(parsed, dict) and "summary" in parsed:
+                return self._normalize_parsed_data(parsed, is_group_chat)
+        raise ValueError("LLM 响应不包含完整的记忆 JSON")
 
     def _build_storage_format(
         self,

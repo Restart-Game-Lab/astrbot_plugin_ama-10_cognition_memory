@@ -9,6 +9,8 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
+from astrbot.api import logger
+
 from .graph_keyword_retriever import GraphKeywordRetriever
 from .graph_vector_retriever import GraphVectorRetriever
 from .rrf_fusion import BM25Result, RRFFusion, VectorResult
@@ -60,10 +62,18 @@ class GraphRetriever:
         if not query or not query.strip():
             return []
 
+        timeout = float(self.config.get("retrieval_timeout_seconds", 10.0))
         keyword_results, vector_results = await asyncio.gather(
-            self.keyword_retriever.search(query, k, session_id, persona_id),
-            self.vector_retriever.search(query, k, session_id, persona_id, query_embedding=query_embedding),
+            asyncio.wait_for(self.keyword_retriever.search(query, k, session_id, persona_id), timeout),
+            asyncio.wait_for(self.vector_retriever.search(query, k, session_id, persona_id, query_embedding=query_embedding), timeout),
+            return_exceptions=True,
         )
+        if isinstance(keyword_results, Exception):
+            logger.warning(f"图关键词召回失败: {keyword_results}")
+            keyword_results = []
+        if isinstance(vector_results, Exception):
+            logger.warning(f"图向量召回失败: {vector_results}")
+            vector_results = []
 
         if not keyword_results and not vector_results:
             return []
@@ -99,6 +109,13 @@ class GraphRetriever:
         current_time = time.time()
         results: list[GraphResult] = []
 
+        def number(value, default):
+            try:
+                value = float(value)
+                return value if math.isfinite(value) else default
+            except (TypeError, ValueError):
+                return default
+
         for item in fused:
             metadata = item.metadata
             if isinstance(metadata, str):
@@ -109,20 +126,20 @@ class GraphRetriever:
             if not isinstance(metadata, dict):
                 metadata = {}
 
-            importance = max(0.0, min(1.0, float(metadata.get("importance", 0.5))))
-            create_time = float(metadata.get("create_time") or current_time)
-            last_access_time = float(metadata.get("last_access_time") or 0.0)
+            importance = max(0.0, min(1.0, number(metadata.get("importance"), 0.5)))
+            create_time = number(metadata.get("create_time"), current_time)
+            last_access_time = number(metadata.get("last_access_time"), 0.0)
             reference_time = max(create_time, last_access_time)
             days_old = max(0.0, (current_time - reference_time) / 86400)
             recency_weight = math.exp(-self.decay_rate * days_old)
             graph_confidence = max(
                 0.0,
-                min(1.0, float(metadata.get("graph_confidence", 0.7))),
+                min(1.0, number(metadata.get("graph_confidence"), 0.7)),
             )
             rrf_normalized = item.rrf_score / max_rrf
 
             # Temporal decay: use atom-level TTL when available
-            atom_ttl = float(metadata.get("ttl_days", 0) or 0)
+            atom_ttl = number(metadata.get("ttl_days"), 0.0)
             temporal_factor = 1.0
             decay_type = str(metadata.get("decay_type", ""))
             if atom_ttl > 0:

@@ -14,6 +14,7 @@ from astrbot.core.provider.provider import EmbeddingProvider, Provider
 from ..storage.conversation_store import ConversationStore
 from .base.config_manager import ConfigManager
 from .base.exceptions import InitializationError, ProviderNotReadyError
+from .managers.backup_manager import BackupManager
 from .managers.conversation_manager import ConversationManager
 from .managers.memory_engine import MemoryEngine
 from .processors.memory_processor import MemoryProcessor
@@ -85,8 +86,10 @@ class PluginInitializer:
                 self._start_retry_task_if_needed()
                 return False
 
-            # 2. Provider 就绪，继续完整初始化
-            await self._complete_initialization()
+            # Serialize initial and retry paths; only one may initialize stores.
+            async with self._initialization_lock:
+                if not self._initialization_complete:
+                    await self._complete_initialization()
             return True
 
         except Exception as e:
@@ -282,6 +285,19 @@ class PluginInitializer:
             return inst_map.get(provider_id)
         return None
 
+    def _resolve_embedding_provider(self):
+        """Resolve the active provider again after AstrBot replaces its instance."""
+        emb_id = self.config_manager.get("provider_settings.embedding_provider_id")
+        if emb_id:
+            provider = self._get_provider_by_id(emb_id, silent=False)
+            if isinstance(provider, EmbeddingProvider):
+                self.embedding_provider = provider
+                return provider
+        providers = self.context.get_all_embedding_providers()
+        if providers:
+            self.embedding_provider = providers[0]
+        return self.embedding_provider
+
     async def _complete_initialization(self):
         """完成完整的初始化流程"""
         if self._initialization_complete:
@@ -313,20 +329,28 @@ class PluginInitializer:
             from ..storage.pg_vec_db import PgVecDB
 
             await init_pool(pg_dsn)
-            logger.info(f"PostgreSQL 连接池已初始化: {pg_dsn.split('@')[1] if '@' in pg_dsn else pg_dsn}")
+            logger.info("PostgreSQL 连接池已初始化")
 
             # schema 自举: 建表 / 补 tsv 列 / 触发器 / 时间列类型修正
-            from ..storage.db_migration import DBMigration
+            from ..storage.db_migration import DBMigration, _detect_schema
+            from ..storage.pg_connection import get_pool
 
+            pool = get_pool()
+            schema = await _detect_schema(pool)
+            backup_manager = BackupManager(self.data_dir, pg_dsn, schema)
+            existing_data = await pool.fetchval(
+                "SELECT to_regclass($1) IS NOT NULL", f"{schema}.documents"
+            )
+            if self.config_manager.get("migration_settings.create_backup", True):
+                # Refuse a version-changing migration when the existing database
+                # cannot be backed up. The version marker is updated only on success.
+                await backup_manager.backup_if_needed_async(existing_data=existing_data)
             migration = DBMigration(str(data_dir_path))
-            try:
-                result = await migration.ensure_schema()
-                logger.info(f"PG schema 自举结果: {result.get('message')}")
-            except Exception as e:
-                logger.warning(f"PG schema 自举失败（继续初始化，可能影响 FTS 检索）: {e}")
+            result = await migration.ensure_schema()
+            logger.info(f"PG schema 自举结果: {result.get('message')}")
 
             # provider_getter 回调: 让 PgVecDB 动态获取最新的 embedding_provider
-            _get_emb = lambda: self.embedding_provider
+            _get_emb = self._resolve_embedding_provider
 
             logger.info(f"[Initializer] 创建 PgVecDB (documents_vec, dim={self.embedding_provider.get_dim()})")
             self.vec_db = PgVecDB(
@@ -354,6 +378,9 @@ class PluginInitializer:
 
             memory_engine_config = {
                 "rrf_k": self.config_manager.get("fusion_strategy.rrf_k", 60),
+                "fusion_mode": self.config_manager.get("fusion_strategy.mode", "score"),
+                "fusion_bm25_weight": self.config_manager.get("fusion_strategy.bm25_weight", 0.5),
+                "fusion_agreement_bonus": self.config_manager.get("fusion_strategy.agreement_bonus", 0.25),
                 "decay_rate": self.config_manager.get(
                     "importance_decay.decay_rate", 0.01
                 ),
@@ -362,6 +389,9 @@ class PluginInitializer:
                 ),
                 "fallback_enabled": self.config_manager.get(
                     "recall_engine.fallback_to_vector", True
+                ),
+                "retrieval_timeout_seconds": self.config_manager.get(
+                    "recall_engine.retrieval_timeout_seconds", 10.0
                 ),
                 "cleanup_days_threshold": self.config_manager.get(
                     "forgetting_agent.cleanup_days_threshold", 30
@@ -374,6 +404,9 @@ class PluginInitializer:
                 ),
                 "stopwords_path": str(stopwords_dir),
                 "graph_memory_enabled": graph_memory_enabled,
+                "graph_memory_atom_enabled": self.config_manager.get("graph_memory.atom_enabled", True),
+                "atom_maintenance_interval_hours": self.config_manager.get("graph_memory.atom_maintenance_interval_hours", 24.0),
+                "atom_forget_delay_days": self.config_manager.get("graph_memory.atom_forget_delay_days", 7.0),
                 "document_route_weight": self.config_manager.get(
                     "graph_memory.document_route_weight", 0.65
                 ),
@@ -472,18 +505,14 @@ class PluginInitializer:
             auto_cleanup_enabled = self.config_manager.get(
                 "forgetting_agent.auto_cleanup_enabled", True
             )
-            if self.memory_engine and (decay_rate > 0 or auto_cleanup_enabled):
-                backup_enabled = self.config_manager.get(
-                    "backup_settings.enabled", True
-                )
-                backup_keep_days = self.config_manager.get(
-                    "backup_settings.keep_days", 7
-                )
+            backup_enabled = self.config_manager.get("backup_settings.enabled", True)
+            backup_keep_days = self.config_manager.get("backup_settings.keep_days", 7)
+            if self.memory_engine and (decay_rate > 0 or auto_cleanup_enabled or backup_enabled):
                 scheduler = DecayScheduler(
                     memory_engine=self.memory_engine,
                     decay_rate=decay_rate,
                     data_dir=self.data_dir,
-                    db_migration=None,
+                    backup_manager=backup_manager,
                     backup_enabled=backup_enabled,
                     backup_keep_days=backup_keep_days,
                 )
@@ -491,6 +520,8 @@ class PluginInitializer:
                 self.decay_scheduler = scheduler
                 logger.info("DecayScheduler 已启动")
 
+            # Persist version only after schema and runtime initialization succeed.
+            backup_manager.write_current_version()
             # 标记初始化完成
             self._initialization_complete = True
             logger.info("AMA-10 Cognition Memory 插件初始化成功。")

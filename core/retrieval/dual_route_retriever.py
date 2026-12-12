@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 from typing import Any, Awaitable, Callable
 
+from astrbot.api import logger
+
 from .graph_retriever import GraphRetriever
 from .hybrid_retriever import HybridResult, HybridRetriever
 
@@ -52,7 +54,14 @@ class DualRouteRetriever:
                 query, expanded_k, session_id, persona_id
             ),
             self.graph_retriever.search(query, expanded_k, session_id, persona_id),
+            return_exceptions=True,
         )
+        if isinstance(doc_results, Exception):
+            logger.warning(f"文档路召回失败: {doc_results}")
+            doc_results = []
+        if isinstance(graph_results, Exception):
+            logger.warning(f"图路召回失败: {graph_results}")
+            graph_results = []
 
         if not graph_results:
             return doc_results[:k]
